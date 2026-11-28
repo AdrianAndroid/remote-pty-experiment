@@ -1,10 +1,12 @@
-# remote-pty-experiment
+# rpty（仓库 remote-pty-experiment）
 
-在异地两台 Mac 之间，通过 WebSocket 中继实现交互式终端访问的实验仓库。
+在异地两台机器之间，通过 WebSocket 中继实现交互式终端访问 —— 现在是一个可以装给别人用的产品：**装一个包，既是控制端也是宿主**。
 
-不用 SSH、不用 frp、不用 chisel，两端都只向云主机主动发起 `wss://` 出站连接，云主机只做**字节透传中继**。
+不用 SSH、不用 frp、不用 chisel，两端都只向云主机主动发起 `wss://` 出站连接，云主机只做**字节透传中继**，并且**按可见域逐人裁剪**（房间里的终端只有房间里那两个人拿得到）。
 
-> 一句话：把 SSH 的 `本地 tty ↔ 加密通道 ↔ 远端 pty` 模型，换成 `浏览器/本地终端 ↔ WSS ↔ 云中继 ↔ WSS ↔ 远端 pty`。
+> 一句话：把 SSH 的 `本地 tty ↔ 加密通道 ↔ 远端 pty` 模型，换成 `Electron 客户端 ↔ WSS ↔ 云中继 ↔ WSS ↔ 同一包里的宿主 sidecar`。
+>
+> 现成安装包：macOS（`.app`，自签未公证）、Ubuntu（`.deb`）。没有独立的"被控端包"。
 
 ---
 
@@ -26,21 +28,23 @@
 ## 架构
 
 ```
- ┌──────────────────┐         ┌────────────────────────┐         ┌──────────────────┐
- │   家 Mac (终端端)  │         │        云主机            │         │   公司 Mac (Agent) │
- │                  │         │                        │         │                  │
- │  xterm.js 网页    │  wss    │   nginx :443  (TLS)    │  wss    │  agent_mac.py    │
- │  或 本地 raw 客户端│ ──────▶ │        ↓               │ ◀────── │        ↓         │
- │                  │  443    │  relay.py :8765        │  443    │  PTY (zsh/bash)  │
- │  键盘/显示        │ ◀────── │   ┌─ 按 role 配对 ─┐   │ ──────▶ │   vim/htop/...   │
- └──────────────────┘         │   └─ 字节透传 ─────┘   │         └──────────────────┘
-                              └────────────────────────┘
+┌──────────────────────────┐      ┌───────────────────────────┐      ┌──────────────────────────┐
+│ 客户端 A（Mac / Linux）    │      │  relay（云主机 · Docker）   │      │ 客户端 B（Mac / Linux）    │
+│                          │      │                           │      │                          │
+│ renderer（xterm.js）      │      │  asyncio + websockets     │      │ renderer（xterm.js）      │
+│   │ IPC                 │      │  clients{} nodes{}        │      │   │ IPC                 │
+│ main · RelayClient ──────┼─/ctl▶│  sessions{} rooms{}       │◀─/ctl┼────── RelayClient · main │
+│   └──────── /d/<token> ──┼─二进制▶│  channels{} viewers{}     │◀─二进制┼────── /d/<token>         │
+│ sidecar · Agent ────────┼─/agent▶│  按可见域逐人选发          │◀─/agent┼────── Agent · sidecar   │
+│   node-pty → zsh         │      │                           │      │   node-pty → bash        │
+└──────────────────────────┘      └───────────────────────────┘      └──────────────────────────┘
 ```
 
-- **Agent 端（公司 Mac）**：出站连 `wss`，本地 `forkpty` 拉起登录 shell，PTY 输出 → ws，ws 输入 → PTY。
-- **Relay（云主机）**：一个 `agent` 连接 + 一个 `terminal` 连接，按 role 配对，只转发不解析数据帧内容。
-- **Terminal 端（家 Mac）**：xterm.js 网页终端，或本地 raw 终端客户端。
-- **没有监听端口**：公司 Mac 不开放 22，不开放任何本地端口；只做出站。
+- **一个包两种角色**：主进程是控制端（`/ctl` + 每会话一条 `/d?role=ctl`），sidecar 是宿主（`/agent` + `/d?role=agent`），同一个 Electron 二进制以 `ELECTRON_RUN_AS_NODE=1` 跑起来。
+- **relay 只做三件事**：鉴权、按可见域裁剪、字节转发。不解析终端内容、不落盘字节。
+- **配对 = 输密码**：点对方卡片 → 输密码 → 一对一会话房间，两端看到的标签列表和顺序完全一致，只有「自己共享 / 对方共享」的角标不同。
+- **两端都不监听端口**：只做出站 `wss://`。
+- 细节（身份隔离、同步协议、断线矩阵、风险清单）见 [docs/35-architecture.md](docs/35-architecture.md)。
 
 ---
 
@@ -86,27 +90,30 @@
 三件已经跑起来了，完整运维细节见 [docs/25-runbook.md](docs/25-runbook.md)。
 
 ```bash
-# 1. relay（云主机，Docker，已经在跑）
-cd /opt/rpty && docker compose ps
-curl https://relay.example.com/healthz        # {"ok":true,"agent":true,...}
+# 1. relay（云主机，Docker）
+cd /opt/1panel/apps/rpty && docker compose ps
+curl https://rpty.zhaojian.xin/healthz        # {"ok":true,"agent":true,...}
 
-# 2. agent（家里 Mac mini，launchd 常驻，开机自启）
-launchctl list | grep rpty
-launchctl kickstart -k gui/$(id -u)/com.example.rpty-agent
-
-# 3. 客户端（MacBook Pro）
-open /Applications/rpty.app
+# 2. 客户端（装了就有宿主，不需要单独的 agent 服务）
+open -a /Applications/rpty.app                # macOS
+sudo dpkg -i rpty-desktop_0.1.0_amd64.deb     # Ubuntu，装完跑 /usr/local/bin/rpty-launch
 ```
 
-首次运行在连接页填 `wss://relay.example.com` 和 token（服务器 `/opt/rpty/.env` 里的 `RPty_TOKEN`），之后自动连、自动开一个终端。
+首次运行在连接页填 relay 地址和 token（服务器上的 `RPty_TOKEN`），之后自动连；
+宿主 sidecar 由客户端自己拉起，关掉客户端它就会向 relay 告别（`HOST_EXIT`）—— 所以"关窗"等于"这台机器上的终端都结束"，见 docs/35 的 P1-8。
 
 开发态：
 
 ```bash
 pnpm install
-cd apps/desktop && pnpm dev          # 热更新开发
-cd apps/desktop && pnpm pack:mac     # 打 .app 到 apps/desktop/release/mac-arm64/
+cd apps/desktop && pnpm dev            # 热更新开发
+cd apps/desktop && pnpm pack:mac       # .app 落在 apps/desktop/release/mac/
+cd apps/desktop && pnpm pack:linux     # .deb 落在 apps/desktop/release/
 ```
+
+打包注意：electron-builder 不读系统代理，要显式 `export HTTP_PROXY=… HTTPS_PROXY=…`；
+mac 自签（`node scripts/sign-mac.mjs release/mac/rpty.app`），装到 `/Applications` 后
+`xattr -dr com.apple.quarantine` 去掉隔离属性。
 
 ---
 
@@ -114,18 +121,18 @@ cd apps/desktop && pnpm pack:mac     # 打 .app 到 apps/desktop/release/mac-arm
 
 ```
 remote-pty-experiment/
-├── README.md
-├── docs/                      # 方案文档（25 = 运行手册）
-├── openspec/                  # 需求规格与变更
-├── server/                    # 云主机中继（Python 3.10 + websockets 12 + Docker）
-│   ├── relay.py
-│   ├── Dockerfile
-│   ├── docker-compose.yml
-│   └── requirements.txt
-├── agent/                     # 被控 Mac 的 PTY 宿主
-│   └── rpty_agent.py
-└── apps/desktop/              # Electron 客户端
-    └── src/{main,preload,renderer,shared}
+├── docs/                      # 设计日志 00–34 + 35（当前实现，先读这个）
+├── openspec/changes/          # 每个功能的变更单（先立 change 再写码）
+├── server/relay.py            # 云主机中继（单文件，asyncio + websockets）
+├── tests/test_relay.py        # relay 用例（FakeWS 驱动，56 个）
+├── deploy/                    # Dockerfile / compose / 部署说明
+└── apps/desktop/              # Electron 客户端 = 控制端 + 宿主
+    ├── src/main/              # 控制端：RelayClient、profile、settings、sidecar 拉起
+    ├── src/agent/             # 宿主 sidecar：node-pty、ring 缓冲、数据通道
+    ├── src/preload/           # contextBridge → window.rpty
+    ├── src/renderer/          # React：设备列表 / 房间 / 标签 / 设置面板
+    ├── src/shared/            # IPC 契约（38 条通道）与协议类型
+    └── scripts/               # sign-mac.mjs、fix-native.mjs
 ```
 
 ---
@@ -136,11 +143,16 @@ remote-pty-experiment/
 - [x] 架构与协议定稿（双连接 `/ctl` + 每会话 `/d/<token>`）
 - [x] relay 实现并部署（阿里云 Docker + openresty 反代 + Let's Encrypt）
 - [x] agent 实现（`pty.fork()` 真 PTY、resize、重连重放、幂等建会话）
-- [x] Electron 客户端（左侧竖向标签列、多终端并行、WebGL 按需挂载）
+- [x] Electron 客户端（竖向标签列、多终端并行、WebGL 按需挂载）
 - [x] 三机端到端打通：命令 / `hostname` / `stty size` / `vim` 均正确
-- [x] agent 装成 launchd 服务（开机自启、崩溃自拉起）
-- [x] 客户端打成 `.app`（`pnpm pack:mac`）
-- [ ] Windows / Linux 客户端
+- [x] 一个包即控制端+宿主（`one-package-install`，手工装过 mac 与 Ubuntu）
+- [x] Ubuntu `.deb` 出包并真机覆盖安装
+- [x] 一对一房间：房间里两端标签集合与顺序一致，只有「自己共享/对方共享」不同
+- [x] 对方掉线按秒倒计时，归零自动回在线列表
+- [x] 标签名跨端同步（名字存在 relay）
+- [x] 终端代理（新开的 PTY 走本机 Clash）
+- [ ] Windows（代码分支有，从未构建运行）
+- [ ] 自动更新（Sparkle 2 讨论过没落地）
 - [ ] PSK 握手与会话级一次一密
 
 ---

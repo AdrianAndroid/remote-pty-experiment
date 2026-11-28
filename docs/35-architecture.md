@@ -1,4 +1,4 @@
-# 35 · 现在的架构（2026-11 实现快照）
+# 35 · 现在的架构（2026-11-29 实现快照）
 
 > **这份文档描述"代码现在是什么样"，不是"当初想做成什么样"。**
 > `docs/00`–`docs/34` 是按时间追加的设计日志，其中 `02`（固定 agent/terminal 角色）、`10`（对称 Peer 的早期草案）、`15`（邀请式配对）已被实现取代；`openspec/changes/` 是每个功能的变更单。
@@ -13,7 +13,7 @@
 │ Mac mini · 客户端 A       │        │  ECS · relay              │        │ Ubuntu · 客户端 B         │
 │                          │        │                           │        │                          │
 │ renderer (xterm.js 6)    │        │  asyncio + websockets     │        │ renderer (xterm.js 6)    │
-│   │  35 条 IPC 通道       │        │                           │        │   │  35 条 IPC 通道       │
+│   │  38 条 IPC 通道       │        │                           │        │   │  38 条 IPC 通道       │
 │ main · RelayClient ──────┼─/ctl──▶│  clients{}  nodes{}       │◀─/ctl──┼────── RelayClient · main │
 │   │        (JSON 信令)    │        │  sessions{} rooms{}       │        │        (JSON 信令)        │
 │   └──────── /d/<token> ──┼─二进制▶│  channels{} viewers{}     │◀─二进制┼────── /d/<token>         │
@@ -31,10 +31,29 @@
 | --- | --- | --- |
 | 1 | **服务端逐人裁剪，不做"广播给所有人、客户端自己过滤"** | 跨机器串台、房间内终端泄露 |
 | 2 | **一个 PTY 只有一条 agent 数据连接 + N 条 viewer；写是共享的** | 两个窗口各开一个 shell，"同步"变成"两个" |
-| 3 | **编号只有 relay 一个权威**，客户端只做估计与回写 | 两端 42 / 50 对不上 |
+| 3 | **编号和标签名只有 relay 一个权威**，客户端只做估计与回写 | 两端 42 / 50 对不上；改的名字只有自己那边变 |
 | 4 | **PTY 的寿命 = 宿主进程的寿命**；标签只是它的视图 | 关掉 app 以为只是"不看了"，其实把别人的终端带走了 |
 | 5 | **身份三层不可混：client（谁）/ node（哪台机器）/ room（哪次通话）** | 只比 client id → 跨机器串台 |
-| 6 | 每个"看起来同步"的东西都有一个**唯一裁决者**：画面=PTY、编号=relay、尺寸=creator、可见性=relay | 两端互相说服，进入拉锯 |
+| 6 | 每个"看起来同步"的东西都有一个**唯一裁决者**：画面=PTY、编号与名字=relay、尺寸=creator、可见性=relay | 两端互相说服，进入拉锯 |
+
+### 0.1 这份文档的时效
+
+最后对齐：`c3571ff`（2026-11-29，mac 与 Ubuntu 都装上了同一版并真机验过）。
+
+最近落进正文的三件事：对方掉线倒计时（§3.3 最后两行）、幽灵房间巡检（P1-21）、
+左下角设置 + 终端代理 + 标签改名（§1.8、§3.8、P2-21）。
+
+**数字是最容易过期的部分**（行数、用例数、IPC 条数）。怀疑文档旧了，跑这三条重算，
+和 §6.1 对不上就说明该更新了：
+
+```bash
+wc -l server/relay.py apps/desktop/src/main/relay-client.ts \
+      apps/desktop/src/shared/ipc.ts apps/desktop/src/renderer/src/App.tsx
+grep -c "def test_" tests/test_relay.py
+python3 -c "import re;s=open('apps/desktop/src/shared/ipc.ts').read()\
+  ;b=s[s.index('IpcChannel = {'):s.index('} as const')]\
+  ;print(len(re.findall(r'^  [A-Za-z]+:', b, re.M)))"
+```
 
 ---
 
@@ -48,19 +67,19 @@
 - **sidecar**（`src/agent/`）= 宿主：由主进程用 `ELECTRON_RUN_AS_NODE=1` 拉起同一个 Electron 二进制，连 `/agent`，每个 PTY 再开一条 `/d?role=agent`。
 - 两者在同一个 app 里共存，互相**只通过 relay 和 `~/.rpty/agents/<node>.sock` 认识**，没有进程内直连。
 
-这样做的直接收益：目标机器不需要 Node、不需要 Python、不需要 ssh；代价是"关窗即退"会把宿主一起带走（见 §4.13）。
+这样做的直接收益：目标机器不需要 Node、不需要 Python、不需要 ssh；代价是"关窗即退"会把宿主一起带走（见 P1-8）。
 
 ### 1.2 进程与连接
 
 | 进程 | 文件 | 负责 | 连接 |
 | --- | --- | --- | --- |
-| Electron main | `main/index.ts`（463 行） | 窗口、菜单、35 条 IPC、profile、sidecar 生命周期 | 出站 WSS × 1 + 每会话 1 |
-| RelayClient | `main/relay-client.ts`（1654 行） | 信令状态机、会话表、房间、重连、心跳 | `/ctl`、`/d?role=ctl` |
+| Electron main | `main/index.ts`（477 行） | 窗口、菜单、38 条 IPC、profile、sidecar 生命周期 | 出站 WSS × 1 + 每会话 1 |
+| RelayClient | `main/relay-client.ts`（1685 行） | 信令状态机、会话表、房间、重连、心跳 | `/ctl`、`/d?role=ctl` |
 | 宿主 Agent | `agent/agent.ts`（406 行） | 收指令开/关 PTY、补快照、`HOST_EXIT` | `/agent` |
-| PtySession | `agent/session.ts`（301 行） | 一个 PTY + 环形缓冲 + 背压 + 数据通道重连 | `/d?role=agent` |
+| PtySession | `agent/session.ts`（306 行） | 一个 PTY + 环形缓冲 + 背压 + 数据通道重连 | `/d?role=agent` |
 | LocalEndpoint | `agent/local-endpoint.ts` | `~/.rpty/agents/<node>.sock` 上的 `whoami`，让主进程认领"我是谁的宿主" | unix socket / 命名管道 |
-| renderer | `renderer/src/App.tsx`（1238 行） | 设备列表 / 房间 / 标签列 / 弹窗 / 只读开关 | 只走 IPC |
-| relay | `server/relay.py`（1917 行） | 鉴权、在线表、可见性、发号、房间、字节转发、落盘 | 监听 8765（容器内 host 网络） |
+| renderer | `renderer/src/App.tsx`（1443 行） | 设备列表 / 房间 / 标签列 / 弹窗 / 只读开关 | 只走 IPC |
+| relay | `server/relay.py`（2027 行） | 鉴权、在线表、可见性、发号、房间、字节转发、落盘 | 监听 8765（容器内 host 网络） |
 
 **连接类型只有三种**，全部由客户端主动建立（两端都不监听公网端口）：
 
@@ -111,13 +130,13 @@ Client ──host──▶ Node ──1:N──▶ Session ──1:1──▶ Ch
 | --- | --- | --- | --- |
 | `Client` | relay 内存 | `id` `conns` `name` `host` `room` `pw_hash` `pw_default` | 一个客户端进程；`conns` 是集合，同一 id 多窗口 = 同一实体的多条连接 |
 | `Node` | relay 内存 | `id` `ws` `name` `platform` `last_list` | 一台机器的宿主；`last_list` 是它最近一次上报的会话列表缓存 |
-| `Session` | relay 内存 + 落盘 | `id` `token` `node` `owner` `room` `index` `claimed` | 一个 PTY；`owner`+`room` 互斥地表达两种可见域 |
+| `Session` | relay 内存 + 落盘 | `id` `token` `node` `owner` `room` `index` `claimed` `title` | 一个 PTY；`owner`+`room` 互斥地表达两种可见域；`title` 是用户起的名字（空 = 没改过） |
 | `Channel` | relay 内存 | `token` `agent` `node` `creator` `viewers{}` | 一条数据通道；`creator` 是尺寸权威 |
 | `Room` | relay 内存 + 落盘 | `id` `members[2]` `state(open/half)` `sessions` `borrowed` | 一次一对一通话 |
 
 落盘只有一份：`RPTY_STATE_FILE`（生产 `/data/relay-state.json`），键是
-`owners / index / claimant / claimant_primary / claimed / rooms / session_room / scope_seq`。
-**没有落盘的**：在线连接（`conns`）、`pw_hash`（重启后要等客户端重新上报）、`Node.last_list`。
+`owners / index / claimant / claimant_primary / claimed / rooms / session_room / titles / scope_seq`。
+**没有落盘的**：在线连接（`conns`）、`pw_hash`（重启后要等客户端重新上报）、`Node.last_list`、`settings.json`（它是客户端本地的，根本不经过 relay，见 §1.8）。
 
 ### 1.6 协议
 
@@ -125,12 +144,15 @@ Client ──host──▶ Node ──1:N──▶ Session ──1:1──▶ Ch
 
 | 方向 | 类型 |
 | --- | --- |
-| client → relay | `CTL_HOST` `CTL_PASSWORD` `ROOM_JOIN` `ROOM_LEAVE` `SESSION_CREATE` `SESSION_CLOSE` `SESSION_RESIZE` `PING` `CTL_LEAVE` |
+| client → relay | `CTL_HOST` `CTL_PASSWORD` `CTL_LEAVE` `ROOM_JOIN` `ROOM_LEAVE` `SESSION_CREATE` `SESSION_CLOSE` `SESSION_RESIZE` `SESSION_RENAME` |
 | agent → relay | `HELLO` `SESSION_LIST` `SESSION_CREATED` `SESSION_SNAPSHOT` `SESSION_EXIT` `HOST_EXIT` `ERROR` `PONG` |
-| relay → client | `HELLO` `NODES` `CLIENTS` `NODE_ONLINE` `NODE_OFFLINE` `NODE_GONE` `SESSION_LIST` `SESSION_CREATED` `SESSION_RESIZED` `SESSION_CLOSED` `SESSION_EXIT` `ROOM_OPEN` `ROOM_CLOSED` `ROOM_PEER_GONE` `ROOM_PEER_BACK` `PASSWORD_SET` `ERROR` |
-| relay → agent | `SESSION_CREATE` `SESSION_CLOSE` `SESSION_RESIZE` `VIEWER_JOINED` `CTL_ONLINE` `PING` |
+| relay → client | `HELLO` `NODES` `CLIENTS` `NODE_ONLINE` `NODE_OFFLINE` `NODE_GONE` `SESSION_LIST` `SESSION_CREATED` `SESSION_RESIZED` `SESSION_RENAME` `SESSION_CLOSED` `SESSION_EXIT` `ROOM_OPEN` `ROOM_CLOSED` `ROOM_PEER_GONE` `ROOM_PEER_BACK` `PASSWORD_SET` `ERROR` `PONG` |
+| relay → agent | `SESSION_CREATE` `SESSION_CLOSE` `SESSION_RESIZE` `VIEWER_JOINED` `CTL_ONLINE` `CTL_OFFLINE` |
 
 数据面：`/d/<token>`，**只有字节**。信令绝不能走数据面——数据面上的任何字节都会被写进 PTY，变成用户屏幕上的乱码。
+
+心跳不在上面这张表里：ctl 与 agent 的半开检测都走 **ws 级 ping/pong**（客户端 10s 发、40s 无字节就 `terminate`；relay 库级 20s/20s）。
+JSON 的 `PING`/`PONG` 是历史路径——relay 仍认 `PING` 并回 `PONG`，但当前没有发送方。
 
 ### 1.7 三条主流程
 
@@ -253,7 +275,8 @@ scope_key(room, owner):
 ```
 
 - `next_index(scope)` 只数"宿主还在报"的会话 + 落盘的 `scope_seq`，取 max+1，写回 `scope_seq`。
-- 客户端本地只是**估计值**：`createSession` 先按当前最大 +1 占位，`SESSION_CREATED` / `SESSION_LIST` 里的真号一到就 `onIndexed` 改标题；用户改过名的不覆盖（`renamed` 标记）。
+- 客户端本地只是**估计值**：`createSession` 先按当前最大 +1 占位，`SESSION_CREATED` / `SESSION_LIST` 里的真号一到就 `onIndexed` 改标签；用户改过名的不覆盖（`renamed` 标记）。
+- 名字不走这套估计：它和编号一样认 relay，但只认 relay **明说的那条**（`SESSION_RENAME` 回执 / 列表里的 `title`），客户端不自己生成（§3.8）。
 - 这就是"两端编号一致"的全部机制：**一个发号器 + 一次回写**，没有协商、没有版本冲突。
 
 ### 2.6 身份生命周期
@@ -339,7 +362,7 @@ relay deliver_snapshot  先发快照 → ready=True → 按序放行 queue
 - 只有创建者能改 PTY 尺寸：relay 在 `SESSION_RESIZE` 里判断 `channel.creator is not ws` 就丢弃。
 - 尺寸变化广播成 `SESSION_RESIZED`，镜像端只改本地锁，不回写。
 - 创建者重连时会重发 `SESSION_CREATE`，relay 顺手把 `channel.creator` 换成新 ws，权威自动恢复。
-- **缺口**：创建者彻底不回来（关窗/断网超时），这条 PTY 的尺寸就永久冻结在最后一次值（见 §4.8）。
+- **缺口**：创建者彻底不回来（关窗/断网超时），这条 PTY 的尺寸就永久冻结在最后一次值（见 P1-7）。
 
 ### 3.5 关闭语义（四种"没了"，行为不同）
 
@@ -377,7 +400,7 @@ connecting ──SESSION_CREATED──▶ active ──ctl/data 断──▶ dis
      └──create 失败──▶ 移除        └──node 30s 不回来──▶ 移除
 ```
 
-标签的 `title` 统一是 `终端 N`（`tabTitle(index)`），房间里再叠一个「自己共享 / 对方共享」的角标（按 `session.node === 我的宿主 node` 算）。用户改名后 `renamed=true`，此后 relay 的编号不再覆盖它。
+标签的默认标题是 `终端 N`（`tabTitle(index)`）；relay 上存过名字（`Session.title`）时以它为准（§3.8），此时 `renamed=true`，replay 来的编号不再覆盖它。房间里再叠一个「自己共享 / 对方共享」的角标（按 `session.node === 我的宿主 node` 算）。
 
 ### 3.8 标签名字：relay 是唯一权威
 
@@ -395,7 +418,7 @@ Session.title        ≤24 字，清洗掉控制字符、折叠空白
 理由和编号一样——两边各写一份，迟早出现"我这里是「构建日志」，他那里还是「终端 4」"。
 
 标题优先级（三处渲染路径必须一致）：**relay 回执 / 列表带的 title > 本机 `readTabStore` 记忆 > `终端 N`**。
-本轮踩到的坑：启动快照（`snapshotSessions()`）这条路径漏了 title，重连回来的端会退回「终端 N」，
+实现时踩到的坑：启动快照（`snapshotSessions()`）这条路径漏了 title，重连回来的端会退回「终端 N」，
 而另一端正显示新名字 —— 三处（`applySnapshot` / `onAdopted` / `onRenamed`）现在共用同一套优先级。
 
 
@@ -482,11 +505,15 @@ Session.title        ≤24 字，清洗掉控制字符、折叠空白
 
 改法：key 用 `node:<nodeId>`（个人桌面按机器分），房间不落盘（现在就是对的）。
 
-### P1-11 改动用户名的寿命 = 一个 PTY 的寿命
+### P1-11 标签名的寿命仍绑在 PTY 上（只是不再绑在本机）
 
-改名只存在 `SessionMeta.title` + localStorage，靠 `sessionId` 对齐。App 重启后 PTY 全没了、`sessionId` 全新，`applySnapshot` 找不到旧记录 → 名字回默认。用户会觉得"我明明改过"。
+名字现在存在 relay（`Session.title`），换端重连、relay 重启、两端同时看着都是同一个值——这部分已经解决（§3.8）。
+但 **PTY 一没，`sessions` 里那条记录连同 title 一起消失**：下次再开是全新的 `session_id`，名字回到 `终端 N`。
 
-改法：持久化时按 `(node, index)` 兜底匹配，或直接承认"改名跟终端同寿"，UI 上不要暗示它会被记住。
+所以准确的语义是：**改名能跨客户端、跨 relay 重启，但不能跨 PTY 死亡**。用户仍然会觉得"我明明改过"。
+
+两条路：要么承认这个语义（UI 上别暗示会记住），要么把名字挂到"标签槽位"（`node + index`）而不是会话上 ——
+代价是编号被复用时可能张冠李戴。当前是前者。
 
 ### P1-12 三套超时没有统一来源
 
@@ -500,9 +527,25 @@ Session.title        ≤24 字，清洗掉控制字符、折叠空白
 
 如果在意观感，可以按 `(scope, 存活数)` 做"最小可用号"分配——代价是要维护"已释放号"集合，且重启后容易撞号。**建议保持现状，只在 UI 上不要强调编号是"第几个"。**
 
-### P2-14 relay 是 1917 行单文件
+### P1-21 幽灵房间：房间的"生"和"死"不在同一个人手上（已兜底）
 
-`Relay` 一个类里塞了：鉴权、HTTP、状态落盘、可见性、房间、发号、节点处理、控制端处理、数据面、快照投递。修改任何一块都要读整个文件；测试靠 `FakeWS` 驱动，没有单元级的分层。
+房间是 relay 内存里的一个对象，成员是两条活连接。但**"这间房该不该活着"没有任何一方拥有权威**：
+
+- relay 重启：房间从状态文件恢复，但宽限计时器不会跟着恢复（定时器在内存里），于是一间 `half` 房可以永远停在 `half`；
+- 客户端 `client.room` 指针丢了、或指着一间已经被 pop 掉的房间：这个人被判成"通话中"，别人点他 → `peer_busy`「对方正在私密会话中」，而在线列表上他又显示空闲；
+- 反过来，房间还在内存里、两个成员都不认领：谁也进不去，也没人会来关它。
+
+真机上就撞到过这一条：点卡片进房，被回「对方正在私密会话中」，可 `/healthz` 上两个客户端都 `busy:false`。
+
+现在有两层兜底：
+1. `_client_room()` 读到不存在的 `room` 就地清空指针（自愈，顺手把卡片状态改回空闲）；
+2. `_room_sweep()` 每 5s 数一遍"真正还挂着这间房的在线客户端"：0 个 → 进宽限后关房；1 个 → 补一条 `ROOM_PEER_GONE` 让在的人看到倒计时；2 个 → 什么都不做。
+
+还没解决的是**谁有资格宣布房间死亡**：现在是"谁最后断、谁来关"，relay 重启后的房间靠巡检补刀，仍然存在最长 `5s + 30s` 的错误窗口（这期间有人点进来会被拒）。
+
+### P2-14 relay 是 2027 行单文件
+
+`Relay` 一个类里塞了：鉴权、HTTP、状态落盘、可见性、房间、发号、改名、节点处理、控制端处理、数据面、快照投递。修改任何一块都要读整个文件；测试靠 `FakeWS` 驱动，没有单元级的分层。
 
 拆法（不动行为）：`state.py`（实体+落盘）、`visibility.py`（纯函数，最好测）、`rooms.py`、`numbering.py`、`transport.py`。`_session_visible` 这种纯函数抽出来之后，隐私相关的回归测试会好写很多。
 
@@ -544,7 +587,7 @@ relay 挂了 = 所有连接断、所有房间关（30s 后 PTY 销毁）。当�
 
 `session.ts` 里 `powershell.exe`、命名管道、`conpty` 的分支都写了，但从未在 Windows 上跑过；`release/mac-arm64/rpty.app` 没签名；升级靠手动装包（`Sparkle 2` 讨论过没落地）。
 
-### P2-23 终端代理的三个边界（用户已知，但要知道）
+### P2-21 终端代理的三个边界（用户已知，但要知道）
 
 1. **只对新 PTY 生效**：改设置不动已经在跑的 shell，用户可能以为"开了就好"。
 2. **跨机要手填局域网地址**：在 A 机设的 `127.0.0.1:7897` 对 B 机的 PTY 毫无意义（指的是 B 自己）。
@@ -552,21 +595,14 @@ relay 挂了 = 所有连接断、所有房间关（30s 后 PTY 销毁）。当�
 3. **只管 PTY，不管 rpty 自己**：`wss://rpty.zhaojian.xin` 走系统网络。真要代理 WS，
    得在 main 里给 `ws` 配 agent / 或做本地转发 —— 本轮没做。
 
-### P1-21 幽灵房间：房间的"生"和"死"不在同一个人手上（本轮已兜底）
+### P2-22 设置文件没有版本号，也没有迁移
 
-房间是 relay 内存里的一个对象，成员是两条活连接。但**"这间房该不该活着"没有任何一方拥有权威**：
+`settings.json` 是裸结构 `{proxy:{...}}`，读的时候逐字段兜底，**没有 `version`**。
 
-- relay 重启：房间从状态文件恢复，但宽限计时器不会跟着恢复（定时器在内存里），于是一间 `half` 房可以永远停在 `half`；
-- 客户端 `client.room` 指针丢了、或指着一间已经被 pop 掉的房间：这个人被判成"通话中"，别人点他 → `peer_busy`「对方正在私密会话中」，而在线列表上他又显示空闲；
-- 反过来，房间还在内存里、两个成员都不认领：谁也进不去，也没人会来关它。
+加第二项设置时如果动了结构（比如收成 `network:{proxy:{...}}`），老用户的文件不会被迁移，只会静默回落默认值：
+面板里开关还是"已开启"，终端却直连了 —— 这类"看起来设了、其实没生效"最难查。
 
-真机上就撞到过这一条：点卡片进房，被回「对方正在私密会话中」，可 `/healthz` 上两个客户端都 `busy:false`。
-
-现在有两层兜底：
-1. `_client_room()` 读到不存在的 `room` 就地清空指针（自愈，顺手把卡片状态改回空闲）；
-2. `_room_sweep()` 每 5s 数一遍"真正还挂着这间房的在线客户端"：0 个 → 进宽限后关房；1 个 → 补一条 `ROOM_PEER_GONE` 让在的人看到倒计时；2 个 → 什么都不做。
-
-还没解决的是**谁有资格宣布房间死亡**：现在是"谁最后断、谁来关"，relay 重启后的房间靠巡检补刀，仍然存在最长 `5s + 30s` 的错误窗口（这期间有人点进来会被拒）。
+改法：写盘带 `version: 1`，读时按版本升级；或者 `loadSettings` 里做一次"能读多少读多少 + 写回规整"。
 
 ### D-22 明确的设计取舍（不是 bug，但要知道）
 
@@ -576,9 +612,11 @@ relay 挂了 = 所有连接断、所有房间关（30s 后 PTY 销毁）。当�
 | 房间固定 1:1 | `Room.members[2]` | 多人协作要重做数据模型（不是加个字段） |
 | 密码 = 进门，不是分级授权 | 一对客户端一个密码 | 没有"只读访客"这种角色 |
 | 标签不是事实 | 列表才是；关终端留灰标签 | 用户可能对着灰标签敲字 |
-| 编号不复用 | `scope_seq` 只增 | 号码会变大（§4.13） |
+| 编号不复用 | `scope_seq` 只增 | 号码会变大（P1-13） |
 | 已有终端不进房间 | `_open_room` 从空开始 | 进房看不到自己在桌面上开过的东西（有意为之） |
 | 无"对方同意" | 密码对了直接建房 | 对方可能正在开会，房间突然出现 |
+| 设置是客户端本地的 | `<userData>/settings.json`，不上 relay | 换台机器要重设；代理地址的含义跟着机器走（§1.8） |
+| 标签名存在 relay 上 | `Session.title` | 名字随 PTY 消失（P1-11）；要"永久记住"得换锚点 |
 
 ---
 
@@ -597,25 +635,25 @@ relay 挂了 = 所有连接断、所有房间关（30s 后 PTY 销毁）。当�
 ### 6.1 文件地图
 
 ```
-server/relay.py                     1917  中继：鉴权/在线表/可见性/发号/房间/数据面/落盘
-tests/test_relay.py                 1140  56 个用例，FakeWS 驱动，覆盖串台/房间/可见性/数据面
+server/relay.py                     2027  中继：鉴权/在线表/可见性/发号/房间/数据面/落盘
+tests/test_relay.py                 1164  56 个用例，FakeWS 驱动，覆盖串台/房间/可见性/数据面
 apps/desktop/src/
-  main/index.ts                      463  窗口、菜单、35 条 IPC、profile、sidecar 生命周期
-  main/relay-client.ts              1654  信令状态机、会话表、房间、四层重连、心跳
+  main/index.ts                      477  窗口、菜单、38 条 IPC、profile、sidecar 生命周期
+  main/relay-client.ts              1685  信令状态机、会话表、房间、四层重连、改名、心跳
   main/profile.ts                    141  profile 解析/播种（一个目录 = 一个客户端）
   main/password.ts                    52  通话密码（明文 0600，默认 admin123）
   main/store.ts                       74  relay 地址 / token / 只读 / 宿主开关
-  main/settings.ts                    ~90  代理设置（不 import electron，靠 RPTY_USER_DATA）
+  main/settings.ts                   124  代理设置（不 import electron，靠 RPTY_USER_DATA）
   main/agent-host.ts                 130  sidecar 拉起、重启退避、日志截断
   agent/agent.ts                     406  /agent 信令、PTY 生命周期、快照、HOST_EXIT
-  agent/session.ts                   301  node-pty、ring 256KB、背压、数据通道重连
+  agent/session.ts                   306  node-pty、ring 256KB、背压、代理环境变量、数据通道重连
   agent/identity.ts                  100  node id / 注册文件 / socket 路径
   agent/local-endpoint.ts            106  ~/.rpty/agents/<node>.sock 上的 whoami
-  shared/ipc.ts                      315  35 条 IPC 通道 + 所有跨进程类型
+  shared/ipc.ts                      352  38 条 IPC 通道 + 所有跨进程类型
   preload/index.ts                         contextBridge 暴露 window.rpty
-  renderer/src/App.tsx              1238  设备列表/房间/标签/弹窗/只读/快捷键
-  renderer/src/components/*.tsx       490  session-list、terminal-pane
-  renderer/src/screens/*.tsx          368  connect、devices
+  renderer/src/App.tsx              1443  设备列表/房间/标签/设置面板/弹窗/只读/快捷键
+  renderer/src/components/*.tsx       551  session-list（含行内改名）、terminal-pane
+  renderer/src/screens/*.tsx          379  connect、devices
 deploy/                                   Dockerfile / compose / README（含 Linux 打包）
 openspec/changes/                         每个功能的变更单（先立 change 再写码）
 ```
@@ -633,6 +671,9 @@ openspec/changes/                         每个功能的变更单（先立 chan
 | 认领 / claim | 无主会话归给"这台机器的宿主客户端"，需要机器匹配 |
 | 编号域 / scope | `room:<id>` 或 `owner:<id>`，各数各的 1..N |
 | 自己共享 / 对方共享 | 房间里的角标：PTY 跑在你这台机器 / 跑在对方那台机器 |
+| 标签名 / title | 用户给终端起的名字，存在 relay（`Session.title`），两端一致（§3.8） |
+| 设置 / settings.json | 客户端本地偏好（目前只有终端代理），不参与同步（§1.8） |
+| 终端代理 | 只注入到**新开的 PTY** 的 `HTTP(S)_PROXY`；rpty 自己的 WSS 不走它 |
 
 ### 6.3 本地验证命令
 
@@ -645,6 +686,16 @@ curl -s https://rpty.zhaojian.xin/healthz | python3 -m json.tool
 
 # 线上房间 / 编号（ECS）
 ssh root@8.152.204.58 "python3 -c \"import json;d=json.load(open('/opt/1panel/apps/rpty/data/relay-state.json'));print(d['rooms']);print(d['scope_seq'])\""
+
+# 标签名（relay 落盘的那份）
+ssh root@8.152.204.58 "python3 -c \"import json;d=json.load(open('/opt/1panel/apps/rpty/data/relay-state.json'));print(d['titles'])\""
+
+# 设置文件（每端各一份，内容不会一样）
+cat ~/Library/Application\ Support/rpty-desktop/settings.json        # mac
+ssh zhaojian@192.168.2.2 'cat ~/.config/rpty-desktop/settings.json'  # ubuntu
+
+# 代理是否真的进了终端（在新开的终端里敲）
+echo $HTTPS_PROXY; curl -sI -m 8 https://github.com | head -1
 
 # 客户端身份（这台机器）
 cat ~/Library/Application\ Support/rpty-desktop/client-id
