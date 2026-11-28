@@ -26,6 +26,10 @@ export interface SessionMeta {
    * 标签标题 / 顺序 / 选中靠它持久化 —— leafId 每次启动都会变，不能当身份。
    */
   sessionId?: string
+  /** relay 给定的编号：房间一套、私有桌面一套，从 1 开始 */
+  index?: number
+  /** 用户改过名字：之后编号再变也不覆盖标题 */
+  renamed?: boolean
   /** 用户摆的位置，越小越前；没摆过就按 relay 的 index */
   order?: number
 }

@@ -121,6 +121,8 @@ interface RemoteSession {
   node: string
   /** 这个 PTY 属于哪个客户端（谁的桌面）：界面按它分桌面，各看各的 */
   owner: string
+  /** relay 给定的编号（房间一套、私有桌面一套）。0 = 还没定号。 */
+  index: number
   /** 本端第一次看到这个会话的时间。列表还没回来时不急着判它死了。 */
   createdAt: number
 }
@@ -145,6 +147,8 @@ export interface RelayHandlers {
   onOwned(leafId: string, owned: boolean): void
   /** PTY 尺寸变了：创建端改了窗口，镜像端得跟着锁到新尺寸。 */
   onResized(leafId: string, cols: number, rows: number): void
+  /** relay 给会话定号了：标签标题用它，两端显示同一个「终端 N」。 */
+  onIndexed(leafId: string, index: number): void
   /** 整个节点的终端都没了（宿主退出 / 离线超时）：标签要真删掉，不是变灰。 */
   onRemoved(leafId: string): void
   /** 房间关了（对方离开 / 我主动离开 / 宽限超时）：带原因、对方名字、是不是我走的。 */
@@ -789,6 +793,12 @@ export class RelayClient {
         // 主进程自己也要记状态：节点掉线时要靠它判断「这个会话是不是真的断了」。
         session.state = 'active'
         this.handlers.onState(session.leafId, 'active')
+        // 编号由 relay 定：创建端先显示一个本地估计值，这里拿到真号就改标题。
+        const idx = Number(msg.index ?? 0) || 0
+        if (idx > 0 && idx !== session.index) {
+          session.index = idx
+          this.handlers.onIndexed(session.leafId, idx)
+        }
         break
       }
 
@@ -997,6 +1007,12 @@ export class RelayClient {
           existing.owned = owned
           this.handlers.onOwned(existing.leafId, owned)
         }
+        // 编号只认 relay 这一份：本地估计值在收到真号时改掉，两端才对得上。
+        const relayIndex = Number(entry.index ?? 0) || 0
+        if (relayIndex > 0 && relayIndex !== existing.index) {
+          existing.index = relayIndex
+          this.handlers.onIndexed(existing.leafId, relayIndex)
+        }
         // 创建端改过窗口：PTY 尺寸跟着变了，本端（镜像）要换锁，
         // 否则还按老行列渲染，换行位置就和宿主对不上。
         const cols = Number(entry.cols ?? 0) || existing.cols
@@ -1130,6 +1146,7 @@ export class RelayClient {
       owned: this.isMine(sessionId, ownerId),
       owner: ownerId || this.clientId,
       node,
+      index,
       createdAt: Date.now()
     }
     this.sessions.set(leafId, session)
@@ -1203,6 +1220,7 @@ export class RelayClient {
       // 归属由 relay 决定：房间里的终端挂房间（owner 为空），私有桌面上的挂我自己。
       owner: this.room ? '' : this.clientId,
       node: nodeId,
+      index: 0,
       createdAt: Date.now()
     }
     this.sessions.set(leafId, session)

@@ -55,6 +55,8 @@ export const IpcChannel = {
   SessionRemoved: 'session:removed',
   /** 主 -> 渲染：PTY 尺寸变了（创建端改了窗口），镜像端要跟着锁到新尺寸 */
   SessionResized: 'session:resized',
+  /** 主 -> 渲染：relay 给这个会话定号了（编号改了标签的「终端 N」） */
+  SessionIndexed: 'session:indexed',
   SessionData: 'session:data',
   SessionStateChanged: 'session:state',
   SessionExit: 'session:exit',
@@ -226,6 +228,11 @@ export interface SessionAdoptedPayload {
   owner?: string
 }
 
+export interface SessionIndexedPayload {
+  leafId: string
+  index: number
+}
+
 export interface SessionResizedPayload {
   leafId: string
   cols: number
@@ -281,6 +288,8 @@ export interface RptyBridge {
   onOwned(handler: (payload: { leafId: string; owned: boolean }) => void): () => void
   onRemoved(handler: (payload: { leafId: string }) => void): () => void
   onResized(handler: (payload: SessionResizedPayload) => void): () => void
+  /** relay 给会话定号 / 改号：标签标题要跟它走，两个窗口才显示同一个编号 */
+  onIndexed(handler: (payload: SessionIndexedPayload) => void): () => void
   onStatus(handler: (payload: RelayStatus) => void): () => void
   /** 房间关了：回列表并说明是对方离开还是超时 */
   onRoomClosed(

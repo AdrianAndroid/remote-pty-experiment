@@ -196,6 +196,8 @@ export default function App(): React.JSX.Element {
             id: item.leafId,
             sessionId: item.sessionId,
             title: old?.title ?? `终端 ${item.index || ++seqRef.current}`,
+            index: item.index || undefined,
+            renamed: false,
             order: old?.order ?? item.index,
             state: 'active' as const,
             owned: item.owned,
@@ -275,6 +277,8 @@ export default function App(): React.JSX.Element {
               id: leafId,
               sessionId,
               title,
+              index: index || undefined,
+              renamed: false,
               order,
               state: 'active' as const,
               owned,
@@ -305,6 +309,19 @@ export default function App(): React.JSX.Element {
     const offResized = window.rpty.onResized(({ leafId, cols, rows }) => {
       setSessions((prev) =>
         prev.map((item) => (item.id === leafId ? { ...item, cols, rows } : item))
+      )
+    })
+
+    // relay 定号 / 改号：标题跟它走，用户自己改过名的不动。
+    // 以前创建端用本地计数器、镜像端用 relay 编号，同一个终端两边一个叫「终端 42」、
+    // 一个叫「终端 50」。
+    const offIndexed = window.rpty.onIndexed(({ leafId, index }) => {
+      setSessions((prev) =>
+        prev.map((item) => {
+          if (item.id !== leafId) return item
+          const title = item.renamed ? item.title : `终端 ${index}`
+          return { ...item, index, title, order: item.renamed ? item.order : index }
+        })
       )
     })
 
@@ -350,6 +367,7 @@ export default function App(): React.JSX.Element {
       offOwned()
       offRemoved()
       offResized()
+      offIndexed()
       offError()
       offReadOnly()
       offRoomClosed()
@@ -443,7 +461,11 @@ export default function App(): React.JSX.Element {
     setError('')
     const { cols, rows } = estimateSize()
     const leafId = crypto.randomUUID()
-    const title = `终端 ${++seqRef.current}`
+    // 编号由 relay 定（房间一套、私有桌面一套）。这里先按当前可见的最大号 +1 占个位，
+    // 收到 relay 的真号后 onIndexed 会改掉 —— 两个窗口才会显示同一个「终端 N」。
+    const guess =
+      sessionsRef.current.reduce((max, item) => Math.max(max, item.index ?? 0), 0) + 1
+    const title = `终端 ${guess}`
     // 先乐观插标签再发请求：连点两下会立刻出现两个标签，
     // 各自走自己的 IPC，不会因为上一发还没回来就被吃掉。
     setSessions((prev) => {
@@ -457,6 +479,8 @@ export default function App(): React.JSX.Element {
           owned: true,
           owner: roomNow ? '' : myClientIdRef.current,
           node: targetNode ?? privateNodeRef.current ?? undefined,
+          index: guess,
+          renamed: false,
           order: maxOrder + 1
         }
       ]
@@ -534,7 +558,11 @@ export default function App(): React.JSX.Element {
   }, [])
 
   const renameSession = useCallback((leafId: string, title: string) => {
-    setSessions((prev) => prev.map((item) => (item.id === leafId ? { ...item, title } : item)))
+    setSessions((prev) =>
+      prev.map((item) =>
+        item.id === leafId ? { ...item, title, renamed: true } : item
+      )
+    )
   }, [])
 
   // 屏幕上的标签：房间看全部（relay 已经筛过），私有桌面只看我名下的。

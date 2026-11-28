@@ -59,6 +59,7 @@ const bridge: RptyBridge = {
   onOwned: subscribe(IpcChannel.SessionOwned),
   onRemoved: subscribe(IpcChannel.SessionRemoved),
   onResized: subscribe(IpcChannel.SessionResized),
+  onIndexed: subscribe(IpcChannel.SessionIndexed),
   onRoomClosed: subscribe(IpcChannel.RelayRoomClosed),
   onStatus: subscribe<RelayStatus>(IpcChannel.RelayStatusChanged),
   onError: subscribe(IpcChannel.RelayError),

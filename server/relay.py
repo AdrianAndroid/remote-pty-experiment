@@ -270,6 +270,9 @@ class Relay:
 
         # 全局会话编号：多节点各自从 1 数会撞号，由 relay 统一分配。
         self.seq = 0
+        # 每个「可见域」各自的编号：房间一间一套、每个客户端私有桌面一套。
+        # 新配对从 1 开始，而不是接着全世界的会话数往下数。
+        self.scope_seq: Dict[str, int] = {}
 
         # 无主会话（归属机制上线前建的、或 relay 重启把表弄丢的）统一认给第一个
         # 带 client 参数连上的控制端。这样「共享」标签永远只出现在非主人那一端，
@@ -491,6 +494,14 @@ class Relay:
             default=0,
         )
 
+        raw_scope = data.get("scope_seq") or {}
+        if isinstance(raw_scope, dict):
+            for key, value in raw_scope.items():
+                try:
+                    self.scope_seq[str(key)] = int(value)
+                except (TypeError, ValueError):
+                    continue
+
         self.seq = max((s.index for s in self.sessions.values()), default=0)
         LOG.info(
             "恢复状态：会话 %d 条（有主 %d），认领者 %s",
@@ -531,6 +542,7 @@ class Relay:
                         "session_room": {
                             s.id: s.room for s in self.sessions.values() if s.room
                         },
+                        "scope_seq": self.scope_seq,
                     },
                     f,
                     ensure_ascii=False,
@@ -1177,7 +1189,7 @@ class Relay:
                                 if idx > self.seq:
                                     self.seq = idx
                             else:
-                                session.index = self.next_index()
+                                session.index = self.next_index(self._session_scope(session))
                             dirty = True
                         item["index"] = session.index
                         LOG.debug("列表定号 sid=%s index=%s", sid[:8], session.index)
@@ -1398,10 +1410,14 @@ class Relay:
             # 补发一遍 SESSION_CREATE，重新发号会让同一个终端在两台机器上
             # 显示成两个不同的编号。
             session = self._ensure_session(sid) if sid else None
+            # 编号落在哪个可见域：房间里算房间的，私有桌面算创建者的。
+            scope = self.scope_key(
+                client.room or "", "" if client.room else (client.id or "")
+            )
             if session is not None and session.index:
                 msg["index"] = session.index
             else:
-                msg["index"] = self.next_index()
+                msg["index"] = self.next_index(scope)
                 if session is not None:
                     session.index = msg["index"]
             if session is not None:
@@ -1525,20 +1541,54 @@ class Relay:
                 if node.ws is not None:
                     await self.send_json(node.ws, {"type": "CTL_OFFLINE"})
 
-    def next_index(self) -> int:
-        """分配下一个全局编号。
+    @staticmethod
+    def scope_key(room: str, owner: str) -> str:
+        """编号的作用域：房间一间一套，私有桌面一人一套。"""
+        if room:
+            return f"room:{room}"
+        if owner:
+            return f"owner:{owner}"
+        return ""
 
-        relay 重启后 seq 归零，但各节点上还活着旧会话。先把已知的最大编号捞回来，
-        否则新会话会从 1 开始和旧会话撞号。
+    def _session_scope(self, session: Session) -> str:
+        return self.scope_key(session.room, session.owner)
+
+    def next_index(self, scope: str = "") -> int:
+        """分配下一个编号 —— 按可见域各数各的。
+
+        以前只有一个全局 seq：编号一路累加到 50，新配对进房间后还接着往下数，
+        用户看到的是「刚开的终端为什么是 50」。现在房间里从 1 数，私有桌面也从 1 数。
+
+        relay 重启后计数表可能没落盘，所以先把同域已有会话的最大编号捞回来，
+        否则新会话会和旧会话撞号。
         """
-        known = [self.seq, *(s.index for s in self.sessions.values())]
-        for node in self.nodes.values():
-            for item in (node.last_list or {}).get("sessions") or []:
-                idx = item.get("index")
-                if isinstance(idx, int):
-                    known.append(idx)
-        self.seq = max(known) + 1
-        return self.seq
+        if not scope:
+            # 认不出作用域（老协议、宿主自报而没有归属的会话）：退回全局计数。
+            known = [self.seq, *(s.index for s in self.sessions.values())]
+            for node in self.nodes.values():
+                for item in (node.last_list or {}).get("sessions") or []:
+                    idx = item.get("index")
+                    if isinstance(idx, int):
+                        known.append(idx)
+            self.seq = max(known) + 1
+            return self.seq
+        # 只数「宿主还在报」的会话：状态文件里躺着的死会话不该把新终端的编号顶高。
+        alive = {
+            str((row or {}).get("session_id") or "")
+            for node in self.nodes.values()
+            for row in ((node.last_list or {}).get("sessions") or [])
+        }
+        known = [self.scope_seq.get(scope, 0)]
+        known.extend(
+            s.index
+            for s in self.sessions.values()
+            if s.index
+            and self._session_scope(s) == scope
+            and (not alive or s.id in alive)
+        )
+        value = max(known) + 1
+        self.scope_seq[scope] = value
+        return value
 
     def resolve_node(self, msg: Dict[str, Any]) -> Optional[Node]:
         """决定这条信令该发给哪个节点。

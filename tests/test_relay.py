@@ -308,6 +308,23 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         rows = again.last("SESSION_LIST")["sessions"]
         self.assertEqual([row["session_id"] for row in rows], ["s1"])
 
+    async def test_room_numbering_starts_at_one(self) -> None:
+        """编号按可见域各数各的：新配对从 1 开始，不接着私有桌面往下数。"""
+        await self.agent("n1")
+        a = await self.client("c1", host="n1")
+        b = await self.client("c2", host="n1")
+        # 私有桌面先开两个，占掉 1、2
+        await self.create(a, sid="p1", token="tp1")
+        await self.create(a, sid="p2", token="tp2")
+        self.assertEqual(self.relay.sessions["p1"].index, 1)
+        self.assertEqual(self.relay.sessions["p2"].index, 2)
+
+        await self.open_room(a, "c1", b, "c2")
+        await self.create(a, sid="r1", token="t1")
+        await self.create(a, sid="r2", token="t2")
+        self.assertEqual(self.relay.sessions["r1"].index, 1, "房间自己的编号从 1 开始")
+        self.assertEqual(self.relay.sessions["r2"].index, 2)
+
     async def test_room_open_does_not_pull_private_sessions(self) -> None:
         """点进对方机器只看到那台机器：建房不搬私有终端，对面一行都不该冒出来。"""
         agent = await self.agent("n1")
