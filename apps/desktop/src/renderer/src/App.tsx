@@ -1074,6 +1074,8 @@ function PasswordDialog({ onClose }: { onClose: () => void }): React.JSX.Element
   const [confirm, setConfirm] = useState('')
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
+  const [resetArm, setResetArm] = useState(false)
+  const [resetting, setResetting] = useState(false)
 
   useEffect(() => {
     void window.rpty.getPasswordInfo().then((current) => {
@@ -1082,6 +1084,21 @@ function PasswordDialog({ onClose }: { onClose: () => void }): React.JSX.Element
       setNext(current.isDefault ? current.password : '')
     })
   }, [])
+
+  /** 换新身份：主进程删掉 id 文件、重新生成，并用新身份重连中继。 */
+  const resetIdentity = async (): Promise<void> => {
+    setResetting(true)
+    const result = await window.rpty.resetIdentity()
+    setResetting(false)
+    setResetArm(false)
+    if (!result.ok) {
+      setError(result.message ?? '换身份失败')
+      return
+    }
+    const current = await window.rpty.getPasswordInfo()
+    setInfo(current)
+    setSaved(true)
+  }
 
   const submit = async (): Promise<void> => {
     setError('')
@@ -1099,7 +1116,8 @@ function PasswordDialog({ onClose }: { onClose: () => void }): React.JSX.Element
       return
     }
     setSaved(true)
-    setInfo({ password: next.trim(), isDefault: next.trim() === 'admin123' })
+    const fresh = await window.rpty.getPasswordInfo()
+    setInfo(fresh)
     onClose()
   }
 
@@ -1151,6 +1169,38 @@ function PasswordDialog({ onClose }: { onClose: () => void }): React.JSX.Element
           </button>
         </div>
         {saved && <p className="modal__hint">已保存</p>}
+
+        {/* 本机身份：装一次就固定。卸载 = 数据目录一起没了 = 新客户端，要重新配对。 */}
+        <div className="modal__identity">
+          <p className="modal__identity-title">本机身份</p>
+          {info && (
+            <p className="modal__identity-row">
+              <span className="modal__identity-name">{info.clientName}</span>
+              <code className="modal__code">{info.clientId.slice(0, 8)}</code>
+            </p>
+          )}
+          <p className="modal__hint">
+            这个 id 存在本机数据目录里，重启、升级安装包都不会变，配对关系和「终端是谁开的」都认它。
+            卸载（删掉数据目录）重装就是一台新客户端，id 重新生成，需要重新配对。
+          </p>
+          {resetArm ? (
+            <div className="modal__identity-confirm">
+              <p className="modal__warn">换成新身份后，当前房间会退出，旧 id 上的配对与归属全部作废。确定？</p>
+              <div className="modal__actions">
+                <button type="button" className="btn" onClick={() => setResetArm(false)}>
+                  算了
+                </button>
+                <button type="button" className="btn btn--danger" disabled={resetting} onClick={() => void resetIdentity()}>
+                  {resetting ? '正在换…' : '确定换新身份'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button type="button" className="btn btn--ghost" onClick={() => setResetArm(true)}>
+              换一个新身份（等同卸载重装）
+            </button>
+          )}
+        </div>
       </form>
     </div>
   )

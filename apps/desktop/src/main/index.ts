@@ -363,6 +363,7 @@ function registerIpc(): void {
   ipcMain.handle(IpcChannel.PasswordSet, async (_event, password: string) =>
     relay.setPassword(password)
   )
+  ipcMain.handle(IpcChannel.IdentityReset, async () => relay.resetIdentity())
 
   ipcMain.handle(IpcChannel.SessionCreate, async (_event, options) => {
     const result = await relay.create(

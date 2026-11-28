@@ -91,7 +91,7 @@ function askLocalAgent(): Promise<string> {
  */
 
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { connect as netConnect } from 'node:net'
 import os from 'node:os'
 import { join } from 'node:path'
@@ -239,9 +239,9 @@ export class RelayClient {
    * 这个客户端自己的身份证。存储在 userData 里，重启不变 ——
    * 不靠它，客户端一重启就忘了哪些终端是自己开的，Tab 会整片变成「共享」。
    */
-  private readonly clientId = loadClientId()
+  private clientId = loadClientId()
   /** 客户端自我名：首次运行生成，不删数据目录就不变（同机多开也各是各的） */
-  private readonly clientName = loadClientName()
+  private clientName = loadClientName()
   /** 自己开过的 sessionId。relay 重启会丢归属，这里留一份兜底。 */
   private readonly ownedIds = loadOwned()
 
@@ -477,7 +477,52 @@ export class RelayClient {
 
   /** 自己的密码：界面上要能看见，也要知道是不是还在用默认值。 */
   getPasswordInfo(): PasswordInfo {
-    return { password: this.password, isDefault: this.passwordIsDefault }
+    return {
+      password: this.password,
+      isDefault: this.passwordIsDefault,
+      clientId: this.clientId,
+      clientName: this.clientName
+    }
+  }
+
+  /**
+   * 换一个全新的客户端身份 —— 程序内的「卸载重装」。
+   *
+   * 客户端 id 存在 userData 的 `client-id` 文件里：不删文件、不换机，装多少次都是同一个 id，
+   * 配对关系与「这个终端是我开的」归属记忆都跟着它走。卸载时数据目录一起没了，重装就是新机器。
+   * 这里把同样的事在运行时做完：删 id / 名字 / 归属三个文件，重新生成，用新身份重连。
+   * 旧身份在 relay 那边会在宽限期后自然下线，不需要（也不该）替它做别的。
+   */
+  async resetIdentity(): Promise<JoinResult> {
+    this.notifyLeave()
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    this.manualClose = true
+    this.resetLocalState()
+    this.closeCtl()
+    const dir = app.getPath('userData')
+    for (const name of ['client-id', 'client-name', 'owned-sessions.json']) {
+      try {
+        unlinkSync(join(dir, name))
+      } catch {
+        // 文件本来就不在：一样是「新身份」的效果
+      }
+    }
+    this.clientId = loadClientId()
+    this.clientName = loadClientName()
+    this.ownedIds.clear()
+    this.setStatus('idle')
+    this.manualClose = false
+    if (!this.config?.url || !this.config?.token) return { ok: true }
+    try {
+      await this.reconnect()
+      return { ok: true }
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'reset_failed',
+        message: err instanceof Error ? err.message : '换身份后重连失败'
+      }
+    }
   }
 
   /** 改自己的密码：落盘 → 立刻上报 relay，旧密码立即失效。 */

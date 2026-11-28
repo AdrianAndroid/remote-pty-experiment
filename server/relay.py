@@ -1019,6 +1019,9 @@ class Relay:
                     "online": True,
                     "host_name": node.name if node else "",
                     "host_online": bool(node and node.ws is not None),
+                    # 宿主是什么系统：卡片上要标「Linux / macOS / Windows」。
+                    # 同名机器（一台 Ubuntu、一台 MacBook，名字都是 zhaojian）光看名字会点错。
+                    "platform": node.platform if node else "",
                     "busy": room is not None,
                     # 在通话中但一方掉线、正在等重连：列表上要写成「通话中 · 重连中」，
                     # 否则第三方会站在那儿白等一个已经不在的人。

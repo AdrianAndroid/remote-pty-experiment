@@ -28,6 +28,8 @@ export const IpcChannel = {
   /** 渲染 -> 主：查 / 改自己的通话密码 */
   PasswordInfo: 'auth:password-info',
   PasswordSet: 'auth:set-password',
+  /** 渲染 -> 主：换一个全新的客户端身份（等同卸载重装：新 id、旧配对记忆清空） */
+  IdentityReset: 'auth:reset-identity',
 
   /** 渲染 -> 主：开一个会话 */
   SessionCreate: 'session:create',
@@ -118,6 +120,8 @@ export interface ClientInfo {
   /** 宿主显示名，认领不上时为空 */
   host_name?: string
   host_online?: boolean
+  /** 宿主的系统：darwin / linux / win32 */
+  platform?: string
   /** 宿主上现有会话数 */
   sessions?: number
   /** 正在私密通话中：列表上点不动，但不写对方是谁 */
@@ -155,6 +159,9 @@ export interface PasswordInfo {
   password: string
   /** 还是出厂默认的 admin123：要在界面上显性提示 */
   isDefault: boolean
+  /** 本机客户端身份：装一次就固定，除非重置身份（等同卸载重装） */
+  clientId: string
+  clientName: string
 }
 
 /** 配对结果：密码错、对方忙、对方离线都在这里回给弹窗，不写全局错误条。 */
@@ -267,6 +274,8 @@ export interface RptyBridge {
   /** 读 / 改自己的通话密码（别人连进来要过的门） */
   getPasswordInfo(): Promise<PasswordInfo>
   setPassword(password: string): Promise<JoinResult>
+  /** 换一个新客户端身份：旧 id/名字/归属记忆全丢，relay 上等于一台新机器 */
+  resetIdentity(): Promise<JoinResult>
 
   create(options: SessionCreateOptions): Promise<SessionCreateResult>
   write(leafId: string, data: string): void

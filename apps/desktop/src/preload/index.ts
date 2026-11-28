@@ -34,6 +34,7 @@ const bridge: RptyBridge = {
   leaveRoom: () => ipcRenderer.invoke(IpcChannel.RoomLeave),
   getPasswordInfo: () => ipcRenderer.invoke(IpcChannel.PasswordInfo),
   setPassword: (password: string) => ipcRenderer.invoke(IpcChannel.PasswordSet, password),
+  resetIdentity: () => ipcRenderer.invoke(IpcChannel.IdentityReset),
   getConfigInfo: (): Promise<ConfigInfo> => ipcRenderer.invoke(IpcChannel.ConfigInfo),
 
   create: (options: SessionCreateOptions): Promise<SessionCreateResult> =>

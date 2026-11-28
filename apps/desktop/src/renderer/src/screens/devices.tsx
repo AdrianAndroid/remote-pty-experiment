@@ -14,6 +14,23 @@
 
 import type { ClientInfo } from '../../../shared/ipc'
 
+/**
+ * 宿主系统标签。两台机器名字都叫 zhaojian 的时候（MacBook 与 Ubuntu 台式机），
+ * 光看名字和「默认密码」两个标签根本分不清，点错就配错机器 —— 系统名是最不容易认错的那条线索。
+ */
+function platformLabel(platform?: string): string {
+  switch (platform) {
+    case 'darwin':
+      return 'macOS'
+    case 'linux':
+      return 'Linux'
+    case 'win32':
+      return 'Windows'
+    default:
+      return ''
+  }
+}
+
 interface DevicesScreenProps {
   clients: ClientInfo[]
   /** 自己的客户端 id：用来在列表里认出「我」 */
@@ -152,6 +169,11 @@ export function DevicesScreen({
                       <span className="devicecard__name">
                         {item.name || item.client.slice(0, 8)}
                         {isSelf && <em className="devicecard__badge devicecard__badge--me">我</em>}
+                        {platformLabel(item.platform) && (
+                          <em className="devicecard__badge devicecard__badge--os">
+                            {platformLabel(item.platform)}
+                          </em>
+                        )}
                         {inCall && (
                           <em className="devicecard__badge devicecard__badge--call">
                             {item.reconnecting ? '通话中 · 重连中' : '通话中'}
@@ -166,6 +188,7 @@ export function DevicesScreen({
                         {item.host && item.host_name
                           ? ` · ${item.host_name.replace(/\.local$/, '')}`
                           : ''}
+                        {item.client ? ` · ${item.client.slice(0, 8)}` : ''}
                       </span>
                     </span>
                     {!isSelf && (
