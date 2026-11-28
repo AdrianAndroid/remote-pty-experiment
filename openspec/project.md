@@ -2,7 +2,9 @@
 
 ## Purpose
 
-在异地两台 Mac 之间建立一条**不依赖 SSH、不依赖反向代理、两端零监听端口**的交互式终端通道，用于在家操作远端 Mac 的真实 PTY。
+在异地两台机器（macOS / Ubuntu）之间建立一条**不依赖 SSH、不依赖反向代理、两端零监听端口**的交互式终端通道，用于操作远端机器上的真实 PTY。
+
+它已经从"两台 Mac + 网页终端"的实验形态走完产品化：**一个安装包既是控制端也是宿主**，配对后两人进同一个私密房间，房间里两端看到的标签集合与顺序一致，只有「自己共享 / 对方共享」的角标不同。
 
 核心动机：公司 Mac 上 `frpc` 一启动即被终端安全软件终止，传统的端口转发与隧道方案全部被封。因此把通道退化为标准 WSS 网页流量——两端只做出站连接，由公网中继完成配对，中继本身不承载任何业务语义。
 
@@ -11,7 +13,7 @@
 | 层 | 技术 | 说明 |
 | --- | --- | --- |
 | 传输 | WebSocket over TLS（`wss://`，443） | 与普通网页流量无异 |
-| Relay（云主机） | Python 3.10.12 / `websockets==12.0` / asyncio | 单进程，监听 `127.0.0.1:8765`，由 1Panel-openresty 暴露 |
+| Relay（云主机） | Python 3.12 / `websockets==15.0.1` / asyncio | 单进程，监听 `127.0.0.1:8765`，由 1Panel-openresty 暴露 |
 | 客户端（两端同一份） | Electron 45 / TypeScript 5.9 / React 19 / `@xterm/xterm` 6 / `node-pty` 1.1 | 主进程持有 PTY 与 WS，渲染进程只做显示 |
 | 反代与证书 | 1Panel-openresty（`network_mode: host`）+ Let's Encrypt | 443 已被占用，复用现有 OpenResty |
 | 部署 | Docker（`network_mode: host`，`mem_limit: 256m`）+ 源码 bind mount | 统一到 1Panel 的容器列表 |
@@ -28,8 +30,9 @@
 - 界面文案一律中文，代码标识符一律英文。
 
 ### 协议约定
-- **控制信道** `/ctl`：JSON 文本帧，只承载信令（REGISTER / LIST / DIAL / INCOMING / ACK / REJ / PING）。
-- **数据信道** `/d/<session_token>`：二进制帧，每个终端一条独立连接。
+- **控制信道** `/ctl`：客户端 JSON 文本帧，只承载信令（`HELLO` / `CLIENTS` / `PAIR` / `SESSION_*` / `ROOM_*` / `SESSION_RENAME` / `SETTINGS_*`）。
+- **宿主信道** `/agent`：同一客户端里的 sidecar 用它注册节点、上报会话、收发 `PTY_*` 与 `CTL_OFFLINE`。
+- **数据信道** `/d/<session_token>?role=ctl|agent`：二进制帧，每个终端一条独立连接，两端各一条。
 - 全链路**禁止**对终端字节做 `decode`/`encode` 往返（会切裂多字节 UTF-8）。
 - relay **不解析**二进制帧体，只按 token 把两条连接配对成字节管道。
 - 首帧必须完成身份声明，5 秒超时关闭。
@@ -42,11 +45,13 @@
 
 ### 目录结构约定
 ```
-apps/desktop/   Electron 客户端（两端同一份）
-server/         relay（Python 单文件 + Dockerfile + compose）
+apps/desktop/   Electron 客户端（控制端 + 宿主 sidecar）
+server/         relay.py（Python 单文件）
+deploy/         Dockerfile / docker-compose.yml / requirements.txt
+tests/          relay 用例（FakeWS 驱动）
 scripts/        发布与运维脚本
-docs/           方案文档
-openspec/       需求规格与变更
+docs/           设计日志 00–34 + 35（当前实现）
+openspec/       需求规格与变更（changes/ 活跃，changes/archive/ 已交付）
 ```
 
 ## Domain Context
@@ -68,10 +73,12 @@ openspec/       需求规格与变更
 ## External Dependencies
 
 - 云主机：公网 IP、443、1Panel-openresty、Docker、Python 3.10
-- 域名 `relay.example.com` 及其 Let's Encrypt 证书（自动续期）
-- 公司 Mac：能出站 443，能运行未签名/已签名 Electron 应用
-- 家 Mac：同客户端
+- 域名 `rpty.zhaojian.xin` 及其 Let's Encrypt 证书（自动续期）
+- 客户端机器：能出站 443，能运行 electron 应用（mac 自签未公证）或安装 deb
 
 ## Change Workflow
 
-任何需求**先建 OpenSpec 变更**（`openspec/changes/<change-id>/`），再实施。变更至少包含 `proposal.md` 与 `tasks.md`，实现完成后归档到 `openspec/specs/`。
+任何需求**先建 OpenSpec 变更**（`openspec/changes/<change-id>/`），再实施。变更至少包含 `proposal.md` 与 `tasks.md`。实现并验收后把整个目录 `git mv` 到
+`openspec/changes/archive/YYYY-MM-DD-<change-id>/`，不在 `changes/` 里留半成品。
+`tasks.md` 里没勾完的项要写清"为什么没做"（被后续变更取代 / 等下次全量构建 / 明确不做），
+否则下一个人分不清是漏做还是废弃。
