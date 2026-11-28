@@ -1038,6 +1038,18 @@ code {
   gap: 10px;
 }
 
+/* 「关闭」这种短按钮以前会被 100% 宽的 primary 挤成一列两个字、甚至挤出弹窗，
+   这里让主按钮吃掉剩余宽度，其余按钮保持自身宽度且不换行 */
+.modal__actions .btn {
+  white-space: nowrap;
+  flex: none;
+}
+
+.modal__actions .btn--primary {
+  flex: 1 1 auto;
+  width: auto;
+}
+
 /* 密码输入：单行、等宽、暗底，输错时下面直接换一行红字 */
 .modal__input {
   width: 100%;
