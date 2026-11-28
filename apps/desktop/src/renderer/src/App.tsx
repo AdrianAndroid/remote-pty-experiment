@@ -501,10 +501,21 @@ export default function App(): React.JSX.Element {
       setError(result.error ?? '创建终端失败')
       return
     }
+    const isPrivate = !!result.private
     if (result.sessionId) {
       const sessionId = result.sessionId
+      // 私有与否以主进程为准（它才知道房间和宿主），标签跟着一起定稿。
       setSessions((prev) =>
-        prev.map((item) => (item.id === leafId ? { ...item, sessionId } : item))
+        prev.map((item) =>
+          item.id === leafId
+            ? {
+                ...item,
+                sessionId,
+                private: isPrivate,
+                title: item.renamed ? item.title : tabTitle(item.index ?? 1, isPrivate)
+              }
+            : item
+        )
       )
     }
   }, [])

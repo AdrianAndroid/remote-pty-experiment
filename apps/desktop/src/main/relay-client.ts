@@ -1284,6 +1284,7 @@ export class RelayClient {
   ): Promise<{
     ok: boolean
     sessionId?: string
+    private?: boolean
     error?: string
   }> {
     if (this.phase !== 'online') return { ok: false, error: '尚未连接 relay' }
@@ -1352,7 +1353,7 @@ export class RelayClient {
     })
     this.openData(session)
 
-    return { ok: true, sessionId }
+    return { ok: true, sessionId, private: isPrivate }
   }
 
   /**

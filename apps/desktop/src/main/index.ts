@@ -375,7 +375,7 @@ function registerIpc(): void {
       options.target
     )
     return result.ok
-      ? { ok: true, sessionId: result.sessionId }
+      ? { ok: true, sessionId: result.sessionId, private: result.private }
       : { ok: false, error: result.error }
   })
 

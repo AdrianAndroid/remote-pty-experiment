@@ -205,6 +205,8 @@ export interface SessionCreateResult {
   sessionId?: string
   pid?: number
   title?: string
+  /** 房间里开在本机的私有终端：只自己可见，标签写「本机 N」 */
+  private?: boolean
   error?: string
 }
 
