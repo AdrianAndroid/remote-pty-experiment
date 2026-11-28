@@ -599,9 +599,41 @@ class Relay:
             room = self.rooms.get(session.room)
             return bool(room) and client_id in room.members
         if session.owner:
-            return session.owner == client_id
-        # 无主：归默认认领者。没有认领者时（单客户端刚起的场景）才放开。
-        return client_id == self.default_claimant or not self.default_claimant
+            if not self._client_hosts(session.owner, session):
+                # 脏归属：记在名下的客户端并不是这台机器的宿主（历史认领留下的）。
+                # 不认这条归属，退化成「无主」—— 交回这台机器自己的客户端，
+                # 而不是把它当成别人的私有终端，也不是谁都能看。
+                return self._client_hosts(client_id, session)
+            if session.owner != client_id:
+                return False
+            # 归属还得和机器对得上：owner 记的是客户端，可终端是开在某台机器上的。
+            # 历史状态里存在「A 机器的主窗口认领了 B 机器的会话」，只比 owner
+            # 就会把这些终端当成 A 的私有终端发出去 —— 跨机器串台的另一半。
+            return self._client_hosts(client_id, session)
+        # 无主：只发给「这台机器的宿主」。认领机制会把任何机器上的孤儿会话记到
+        # 主窗口名下，谁都不问它在哪台机器上 —— 那是跨机器串台的入口。
+        # 所以判据不是「谁是主窗口」，而是「这台机器是不是你在托管」。
+        return self._client_hosts(client_id, session)
+
+    def _client_hosts(self, client_id: str, session: Session) -> bool:
+        """这个客户端是不是这台机器的宿主。
+
+        会话的 node 为空（老协议没记）时放行：没有证据就按老行为处理，
+        否则升级一次就把所有老终端都藏了。
+        """
+        if not session.node:
+            return True
+        client = self.clients.get(client_id)
+        if client is None or not client.host:
+            return False
+        return client.host == session.node
+
+    def _claimant_hosts(self, session: Session) -> bool:
+        """默认认领者是不是这台机器的宿主 —— 无主会话认领的唯一附加条件。"""
+        claimant = self.clients.get(self.default_claimant) if self.default_claimant else None
+        if claimant is None or not claimant.host or not session.node:
+            return False
+        return claimant.host == session.node
 
     def _row_visible(self, client_id: str, row: Dict[str, Any]) -> bool:
         """列表里的一行（SESSION_LIST 的 item）是否该发给这个客户端。"""
@@ -914,13 +946,17 @@ class Relay:
                     rows.append({**item, "owner": ""})
                     continue
                 owner = session.owner if session is not None else ""
+                # 认领必须同时满足「我是主窗口」和「这台机器是我的宿主」。
+                # 只看前者的话，A 机器上的孤儿终端会被记到 B 机器的主窗口名下，
+                # 然后被 B 的客户端当成自己的终端显示出来 —— 跨机器串台就是这么来的。
                 if not owner and sid and self.default_claimant:
                     session = self._ensure_session(sid)
-                    session.owner = self.default_claimant
-                    session.claimed = True
-                    owner = session.owner
-                    claimed = True
-                    LOG.info("无主会话认领 sid=%s -> %s", sid[:8], owner[:8])
+                    if self._claimant_hosts(session):
+                        session.owner = self.default_claimant
+                        session.claimed = True
+                        owner = session.owner
+                        claimed = True
+                        LOG.info("无主会话认领 sid=%s -> %s", sid[:8], owner[:8])
                 rows.append({**item, "owner": owner})
             else:
                 rows.append(item)

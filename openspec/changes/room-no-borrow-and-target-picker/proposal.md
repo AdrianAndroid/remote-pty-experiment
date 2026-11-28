@@ -39,3 +39,28 @@
   `test_room_close_leaves_outside_private_sessions_alone`）。
 - `pnpm typecheck` 通过；mac x64 包签名 `codesign --verify --strict --deep` 通过并已安装。
 - 生产 relay 已 `scp relay.py` + 重启容器，`/healthz` ok。
+
+## 追加：把可见性从「谁是主人」改成「谁的机器」
+
+真机上还看到「A 机器的窗口里显示 B 机器的终端」，追下去是两处只比客户端 id 的漏洞：
+
+1. `_session_visible` 的私有域只判 `session.owner == client_id` —— 但 owner 记的是客户端，
+   终端实际开在 `session.node` 上。历史状态里存在「Mac mini 的主窗口认领了 MacBook Pro
+   上的会话」，只比 owner 就把这些终端当成了它的私有终端。
+2. 无主会话的旧规则是 `client_id == default_claimant or not default_claimant`：
+   没认领者时**对所有人放开**；`decorate_sessions` 又会把任意机器上的孤儿会话
+   一次性认给主窗口。于是「主窗口是谁」就等于「谁能看所有机器上的孤儿终端」。
+
+现在的判据是三段式，全部要求「机器对得上」：
+
+- 有主且归属与机器一致 → 只发给 owner；
+- 有主但归属与机器不一致（脏数据）→ 不认这条归属，退化成无主处理；
+- 无主 → 只发给这台机器的宿主客户端（不再看谁是主窗口，也不再对所有人放开）。
+
+客户端侧再加一道：不在房间里时，跳过 `owner` 不是自己、且非空的任何行 ——
+服务端一次误发不该变成界面上的串台。
+
+### 新增回归用例
+
+- `test_orphan_on_another_machine_is_not_claimed`：别的机器上的无主终端不能认领给我；
+- `test_owner_on_another_machine_is_not_visible`：脏归属（owner 是我、机器不是我的）也不发给我。

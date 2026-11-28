@@ -985,6 +985,9 @@ export class RelayClient {
       // 本端主动撤掉的镜像会话：PTY 还在，但这次别自动装回来。
       if (this.detached.has(sid)) continue
       const ownerId = String(entry.owner ?? '')
+      // 服务端已经按可见域筛过，这里再挡一道：别人的私有终端不挂到我的桌面上。
+      // 客户端不作为边界，但也不该把服务端一次误发变成界面上的「串台」。
+      if (!this.room && ownerId && ownerId !== this.clientId) continue
       const existing = this.bySessionId.get(sid)
       if (existing) {
         // 归属会变：可能是这个客户端重启前开的（relay 有记录），

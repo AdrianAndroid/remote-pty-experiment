@@ -724,6 +724,35 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         # 新会话不会和老会话撞号
         self.assertEqual(reborn.next_index(), 2)
 
+    async def test_owner_on_another_machine_is_not_visible(self) -> None:
+        """历史脏数据：A 机器的客户端名下有 B 机器的终端 —— 不能发给它。"""
+        await self.agent("n1")
+        other = await self.agent("n2")
+        ctl = await self.client("c1", host="n1", primary=True)
+        await self.client("c2", host="n2")
+        await self.feed(
+            other,
+            {"type": "SESSION_LIST", "sessions": [{"session_id": "s9", "data_token": "t9"}]},
+        )
+        self.relay.sessions["s9"].owner = "c1"  # 脏归属：c1 其实是 n1 的宿主
+        await self.relay._push_session_lists("c1")
+        self.assertEqual(
+            ctl.last("SESSION_LIST")["sessions"], [], "别人机器上的终端不该出现在我的桌面"
+        )
+
+    async def test_orphan_on_another_machine_is_not_claimed(self) -> None:
+        """别的机器上的无主终端不能被认领成我的 —— 跨机器串台的口子。"""
+        other = await self.agent("n1")
+        await self.agent("n2")
+        ctl = await self.client("c1", host="n2", primary=True)
+        await self.feed(
+            other,
+            {"type": "SESSION_LIST", "sessions": [{"session_id": "alien", "data_token": "ta"}]},
+        )
+        self.assertEqual(self.relay.sessions["alien"].owner, "", "不在我宿主上的不归我")
+        self.assertFalse(self.relay.sessions["alien"].claimed)
+        self.assertEqual(ctl.last("SESSION_LIST")["sessions"], [], "这台机器上的终端不该发给我")
+
     async def test_orphan_session_claimed_by_primary(self) -> None:
         agent = await self.agent("n1")
         ctl = await self.client("c1", host="n1", primary=True)
