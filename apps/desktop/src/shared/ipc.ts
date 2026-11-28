@@ -36,6 +36,8 @@ export const IpcChannel = {
   SessionWrite: 'session:write',
   SessionResize: 'session:resize',
   SessionClose: 'session:close',
+  /** 渲染 -> 主：给一条终端改名（名字由 relay 保管，两端同步） */
+  SessionRename: 'session:rename',
   /** 渲染 -> 主：拉当前所有会话（窗口加载晚于 relay 连接时，adopt 事件已经过去了） */
   SessionSnapshot: 'session:snapshot',
   /** 渲染 -> 主：这个面板的 xterm 已经挂好了，可以开始灌字节 */
@@ -59,6 +61,8 @@ export const IpcChannel = {
   SessionResized: 'session:resized',
   /** 主 -> 渲染：relay 给这个会话定号了（编号改了标签的「终端 N」） */
   SessionIndexed: 'session:indexed',
+  /** 主 -> 渲染：这条终端被改名了（自己改的、或房间里对方改的） */
+  SessionRenamed: 'session:renamed',
   SessionData: 'session:data',
   SessionStateChanged: 'session:state',
   SessionExit: 'session:exit',
@@ -69,7 +73,11 @@ export const IpcChannel = {
   /** 主 -> 渲染：菜单命令 */
   MenuCommand: 'menu:command',
   /** 主 -> 渲染：一句提示（应用内 Toast，不弹模态框） */
-  AppNotice: 'app:notice'
+  AppNotice: 'app:notice',
+
+  /** 渲染 -> 主：读 / 改应用设置（代理等） */
+  SettingsGet: 'settings:get',
+  SettingsSet: 'settings:set'
 } as const
 
 export type MenuCommand =
@@ -191,6 +199,24 @@ export interface RelayStatus {
   message?: string
 }
 
+/**
+ * 终端代理：只作用于**新开的终端**（PTY 的环境变量）。
+ *
+ * 典型用法：本机 Clash 监听 7897，开终端里 git clone github 走代理。
+ * 别的机器上的终端要填本机的局域网地址（Clash 需允许局域网连接）。
+ */
+export interface ProxySettings {
+  enabled: boolean
+  /** 形如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897 */
+  url: string
+  /** 不走代理的地址，逗号分隔 */
+  noProxy: string
+}
+
+export interface AppSettings {
+  proxy: ProxySettings
+}
+
 export interface SessionCreateOptions {
   leafId: string
   cols: number
@@ -233,6 +259,13 @@ export interface SessionAdoptedPayload {
   node?: string
   /** 这个会话属于哪个客户端（client id）：每个客户端各看各的桌面 */
   owner?: string
+  /** 用户起的名字（空 = 没改过） */
+  title?: string
+}
+
+export interface SessionRenamedPayload {
+  leafId: string
+  title: string
 }
 
 export interface SessionIndexedPayload {
@@ -281,6 +314,8 @@ export interface RptyBridge {
   write(leafId: string, data: string): void
   resize(leafId: string, cols: number, rows: number): void
   close(leafId: string): Promise<void>
+  /** 改标签名：relay 是权威，成功后两端同步（回执走 onRenamed） */
+  rename(leafId: string, title: string): void
   snapshotSessions(): Promise<SessionAdoptedPayload[]>
   ready(leafId: string): void
   unready(leafId: string): void
@@ -299,6 +334,8 @@ export interface RptyBridge {
   onResized(handler: (payload: SessionResizedPayload) => void): () => void
   /** relay 给会话定号 / 改号：标签标题要跟它走，两个窗口才显示同一个编号 */
   onIndexed(handler: (payload: SessionIndexedPayload) => void): () => void
+  /** 终端被改名（自己或对方）：两端标题一起变 */
+  onRenamed(handler: (payload: SessionRenamedPayload) => void): () => void
   onStatus(handler: (payload: RelayStatus) => void): () => void
   /** 房间关了：回列表并说明是对方离开还是超时 */
   onRoomClosed(
@@ -308,4 +345,8 @@ export interface RptyBridge {
   /** 主进程的一句提示：渲染层用 Toast 显示，不打断操作 */
   onNotice(handler: (text: string) => void): () => void
   onMenu(handler: (command: MenuCommand, arg?: number) => void): () => void
+
+  /** 应用设置：代理等。改完对之后新开的终端生效。 */
+  getSettings(): Promise<AppSettings>
+  updateSettings(patch: Partial<AppSettings>): Promise<AppSettings>
 }

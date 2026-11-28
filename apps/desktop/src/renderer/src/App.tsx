@@ -14,6 +14,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
+  AppSettings,
   ClientInfo,
   ConfigInfo,
   MenuCommand,
@@ -130,6 +131,8 @@ export default function App(): React.JSX.Element {
   const [joinBusy, setJoinBusy] = useState(false)
   /** 「我的密码」设置弹窗 */
   const [passwordOpen, setPasswordOpen] = useState(false)
+  /** 设置面板（代理等）；左下角 ⚙ 打开 */
+  const [settingsOpen, setSettingsOpen] = useState(false)
   /** 新建终端时「在哪台机器上开」的选择框；null = 没开 */
   const [createPicker, setCreatePicker] = useState<CreateTargetOption[] | null>(null)
   /** 配对请求的超时计时：relay 不回话时也得把「连接中…」收掉，不能一直转 */
@@ -198,12 +201,15 @@ export default function App(): React.JSX.Element {
           // 编号跟被控机走：两个窗口看到的是同一个「终端 N」。
           if (item.index > seqRef.current) seqRef.current = item.index
           const old = savedById.get(item.sessionId)
+          // 名字的优先级和 onAdopted 一致：relay（两端一致的真值）> 本机这份标签记忆 > 「终端 N」。
+          // 启动时的快照会带 relay 上的 title —— 漏了这一步，重连后对面改过的名字会退回「终端 N」。
+          const title = item.title || old?.title || tabTitle(item.index || ++seqRef.current)
           return {
             id: item.leafId,
             sessionId: item.sessionId,
-            title: old?.title ?? tabTitle(item.index || ++seqRef.current),
+            title,
             index: item.index || undefined,
-            renamed: false,
+            renamed: Boolean(item.title),
             order: old?.order ?? item.index,
             state: 'active' as const,
             owned: item.owned,
@@ -265,14 +271,15 @@ export default function App(): React.JSX.Element {
 
     // 宿主上已有会话（房间里的另一台机器、或我上次留下的）：挂上去镜像同一块终端。
     const offAdopted = window.rpty.onAdopted(
-      ({ leafId, sessionId, owned, index, cols, rows, node, owner }) => {
+      ({ leafId, sessionId, owned, index, cols, rows, node, owner, title: relayTitle }) => {
         setSessions((prev) => {
           if (prev.some((item) => item.id === leafId)) return prev
           if (index > seqRef.current) seqRef.current = index
           const saved = roomRef.current
             ? undefined
             : readTabStore()[MINE_KEY]?.items.find((item) => item.sessionId === sessionId)
-          const title = saved?.title ?? tabTitle(index || ++seqRef.current)
+          // 名字的优先级：relay（两端一致的真值）> 本机这份标签记忆 > 「终端 N」
+          const title = relayTitle || saved?.title || tabTitle(index || ++seqRef.current)
           const order = saved?.order ?? index
           const wantActive = pendingActiveRef.current === sessionId
           if (wantActive) pendingActiveRef.current = null
@@ -284,7 +291,7 @@ export default function App(): React.JSX.Element {
               sessionId,
               title,
               index: index || undefined,
-              renamed: false,
+              renamed: Boolean(relayTitle),
               order,
               state: 'active' as const,
               owned,
@@ -327,6 +334,18 @@ export default function App(): React.JSX.Element {
           if (item.id !== leafId) return item
           const title = item.renamed ? item.title : tabTitle(index)
           return { ...item, index, title, order: item.renamed ? item.order : index }
+        })
+      )
+    })
+
+    // 终端被改名：名字的权威在 relay，自己改的和对方改的都走这一条。
+    // 不在本端先改标题 —— 两边各写一份必然出现"我这里是构建、他那里还是终端 3"。
+    const offRenamed = window.rpty.onRenamed(({ leafId, title }) => {
+      setSessions((prev) =>
+        prev.map((item) => {
+          if (item.id !== leafId) return item
+          if (!title) return { ...item, renamed: false, title: tabTitle(item.index ?? 1) }
+          return { ...item, title, renamed: true }
         })
       )
     })
@@ -379,6 +398,7 @@ export default function App(): React.JSX.Element {
       offRemoved()
       offResized()
       offIndexed()
+      offRenamed()
       offError()
       offReadOnly()
       offRoomClosed()
@@ -586,12 +606,16 @@ export default function App(): React.JSX.Element {
     })
   }, [])
 
+  /**
+   * 改名：只把意图交给主进程，标题等 relay 的回执再改。
+   *
+   * 本地先改会让"我改了但对方没变"这种半成功看起来像成功了 ——
+   * 而这条路本来就是为了两个人看到同一个名字。
+   */
   const renameSession = useCallback((leafId: string, title: string) => {
-    setSessions((prev) =>
-      prev.map((item) =>
-        item.id === leafId ? { ...item, title, renamed: true } : item
-      )
-    )
+    const clean = title.trim().slice(0, 24)
+    if (!clean) return
+    window.rpty.rename(leafId, clean)
   }, [])
 
   // 屏幕上的标签：房间看全部（relay 已经筛过），且只按 relay 的编号排序 ——
@@ -884,6 +908,7 @@ export default function App(): React.JSX.Element {
           error={error}
           onJoin={openJoin}
           onPasswordSettings={openPasswordSettings}
+          onSettings={() => setSettingsOpen(true)}
           passwordIsDefault={status.passwordIsDefault}
           onExitRelay={() => void handleDisconnect()}
           onReload={() => void window.rpty.getStatus().then(setStatus)}
@@ -899,6 +924,7 @@ export default function App(): React.JSX.Element {
           onClose={closeJoin}
         />
         {passwordOpen && <PasswordDialog onClose={() => setPasswordOpen(false)} />}
+        {settingsOpen && <SettingsDialog onSettingsOpen={setSettingsOpen} onNotice={setNotice} />}
         <Toast text={notice} onClose={() => setNotice('')} />
       </>
     )
@@ -947,6 +973,7 @@ export default function App(): React.JSX.Element {
         onCreate={() => void requestCreate()}
         onClose={(id) => void closeSession(id)}
         onRename={renameSession}
+        onSettings={() => setSettingsOpen(true)}
         onToggle={() => setCollapsed((value) => !value)}
         onToggleReadOnly={() => void toggleReadOnly()}
         onDisconnect={() => void closeOrLeaveRef.current()}
@@ -1004,6 +1031,131 @@ export default function App(): React.JSX.Element {
         }}
         onClose={() => setCreatePicker(null)}
       />
+
+      {settingsOpen && <SettingsDialog onSettingsOpen={setSettingsOpen} onNotice={setNotice} />}
+    </div>
+  )
+}
+
+/**
+ * 设置面板（左下角 ⚙）。
+ *
+ * 目前只有「终端代理」：开 PTY 时把 HTTP(S)_PROXY / ALL_PROXY 塞进环境变量，
+ * 让终端里的 git clone / curl / npm 走代理 —— 不是给 rpty 自己的 WSS 用。
+ *
+ * 刻意写明「只对新开的终端生效」：已经在跑的 shell 不会因为改设置而改道，
+ * 否则用户会看到"两个窗口一个走了代理一个没走"，比不生效更难查。
+ */
+function SettingsDialog({
+  onSettingsOpen,
+  onNotice
+}: {
+  onSettingsOpen: (open: boolean) => void
+  onNotice: (text: string) => void
+}): React.JSX.Element {
+  const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    void window.rpty.getSettings().then(setSettings)
+  }, [])
+
+  const patch = (next: Partial<AppSettings['proxy']>): void => {
+    setSettings((prev) => (prev ? { ...prev, proxy: { ...prev.proxy, ...next } } : prev))
+  }
+
+  const save = async (): Promise<void> => {
+    if (!settings) return
+    setError('')
+    const url = settings.proxy.url.trim()
+    if (settings.proxy.enabled && !/^(https?|socks5h?):\/\//i.test(url)) {
+      setError('代理地址要写成 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897')
+      return
+    }
+    setSaving(true)
+    try {
+      const next = await window.rpty.updateSettings({ proxy: { ...settings.proxy, url } })
+      setSettings(next)
+      onNotice(
+        next.proxy.enabled
+          ? `终端代理已开启：新开的终端走 ${next.proxy.url}`
+          : '终端代理已关闭：新开的终端直连'
+      )
+      // 存完就关：Toast 在面板底下看不见，关掉才看得到「已开启 / 已关闭」。
+      onSettingsOpen(false)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="modal" role="dialog" aria-modal="true" onClick={() => onSettingsOpen(false)}>
+      <div className="modal__box" onClick={(event) => event.stopPropagation()}>
+        <h2 className="modal__title">设置</h2>
+        <p className="modal__body">
+          终端代理：开了之后，<strong>新开的</strong>终端会带上代理环境变量，
+          里面的 git / curl / npm 都走它。已经在跑的终端不受影响。
+        </p>
+
+        {settings && (
+          <>
+            <label className="modal__check">
+              <input
+                type="checkbox"
+                checked={settings.proxy.enabled}
+                onChange={(event) => patch({ enabled: event.target.checked })}
+              />
+              <span>给终端开代理</span>
+            </label>
+
+            <input
+              className="modal__input"
+              type="text"
+              value={settings.proxy.url}
+              autoComplete="off"
+              placeholder="http://127.0.0.1:7897"
+              onChange={(event) => patch({ url: event.target.value })}
+            />
+            <input
+              className="modal__input"
+              type="text"
+              value={settings.proxy.noProxy}
+              autoComplete="off"
+              placeholder="不走代理的地址，逗号分隔"
+              onChange={(event) => patch({ noProxy: event.target.value })}
+            />
+
+            {error ? (
+              <p className="modal__error">{error}</p>
+            ) : (
+              <p className="modal__hint">
+                默认值是本机 Clash 的混合端口 7897。如果终端开在<strong>别的机器</strong>上，
+                要填跑 Clash 那台机器的局域网地址（并在 Clash 里允许局域网连接）——
+                127.0.0.1 在对面指的是对面自己。验证：新开一个终端敲
+                <code className="modal__code">curl -I https://github.com</code>。
+              </p>
+            )}
+
+            <div className="modal__actions">
+              <button type="button" className="btn" onClick={() => onSettingsOpen(false)}>
+                关闭
+              </button>
+              <button type="button" className="btn btn--primary" disabled={saving} onClick={() => void save()}>
+                {saving ? '保存中…' : '保存'}
+              </button>
+            </div>
+
+            <div className="modal__identity">
+              <p className="modal__identity-title">这一项改的是</p>
+              <p className="modal__hint">
+                本机设置文件 <code className="modal__code">settings.json</code>（跟 client-id 在同一个数据目录）。
+                每个客户端各存各的：在 Ubuntu 上要单独设一遍，填这台 Mac 的局域网地址。
+              </p>
+            </div>
+          </>
+        )}
+      </div>
     </div>
   )
 }

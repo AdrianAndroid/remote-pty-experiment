@@ -4,6 +4,7 @@
 
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
+  AppSettings,
   ConfigInfo,
   MenuCommand,
   RelayConfig,
@@ -44,6 +45,8 @@ const bridge: RptyBridge = {
   resize: (leafId: string, cols: number, rows: number) =>
     ipcRenderer.send(IpcChannel.SessionResize, { leafId, cols, rows }),
   close: (leafId: string) => ipcRenderer.invoke(IpcChannel.SessionClose, leafId),
+  rename: (leafId: string, title: string) =>
+    ipcRenderer.send(IpcChannel.SessionRename, { leafId, title }),
   snapshotSessions: () => ipcRenderer.invoke(IpcChannel.SessionSnapshot),
   ready: (leafId: string) => ipcRenderer.send(IpcChannel.SessionReady, leafId),
   unready: (leafId: string) => ipcRenderer.send(IpcChannel.SessionUnready, leafId),
@@ -61,11 +64,15 @@ const bridge: RptyBridge = {
   onRemoved: subscribe(IpcChannel.SessionRemoved),
   onResized: subscribe(IpcChannel.SessionResized),
   onIndexed: subscribe(IpcChannel.SessionIndexed),
+  onRenamed: subscribe(IpcChannel.SessionRenamed),
   onRoomClosed: subscribe(IpcChannel.RelayRoomClosed),
   onStatus: subscribe<RelayStatus>(IpcChannel.RelayStatusChanged),
   onError: subscribe(IpcChannel.RelayError),
   // 主进程说一句就走（比如"已新建客户端"），渲染层拿 Toast 显示，不弹模态框。
   onNotice: subscribe<string>(IpcChannel.AppNotice),
+  getSettings: (): Promise<AppSettings> => ipcRenderer.invoke(IpcChannel.SettingsGet),
+  updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> =>
+    ipcRenderer.invoke(IpcChannel.SettingsSet, patch),
   onMenu: (handler: (command: MenuCommand, arg?: number) => void) => {
     const listener = (
       _event: Electron.IpcRendererEvent,

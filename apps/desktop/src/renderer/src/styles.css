@@ -1181,3 +1181,37 @@ code {
   border: 1px solid rgba(255, 108, 108, 0.4);
   color: #ff9b9b;
 }
+
+/* 设置面板里的勾选项：一行一个开关，别做成横排两个词 */
+.modal__check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 10px;
+  font-size: 13px;
+  color: #cfe0f5;
+  cursor: pointer;
+  user-select: none;
+}
+
+.modal__check input {
+  width: 15px;
+  height: 15px;
+  accent-color: #3b82f6;
+  cursor: pointer;
+}
+
+/* 标签行内改名：双击标签后原地变成输入框，宽度跟着标签列走 */
+.tab__rename {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 4px;
+  border: 1px solid #3b82f6;
+  border-radius: 4px;
+  background: #0c1626;
+  color: #e8f0fb;
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}

@@ -20,6 +20,7 @@ import {
   seedProfile
 } from './profile'
 import { hostEnabled, loadConfig, saveConfig, saveHost, saveReadOnly } from './store'
+import { loadSettings, saveSettings } from './settings'
 
 let win: BrowserWindow | null = null
 
@@ -34,6 +35,9 @@ const profile = initProfile(profilesRoot(app.getPath('appData')), {
   userData: process.env.RPTY_USERDATA
 })
 app.setPath('userData', profile.dir)
+// 宿主 agent 是独立进程（拿 Electron 当 Node 跑），它开 PTY 时要读设置（代理），
+// 而那里拿不到 app.getPath —— 用环境变量把目录递下去。
+process.env.RPTY_USER_DATA = profile.dir
 // 新 profile 目录可能还不存在：client-id / client-name 都是直接写文件的，
 // 目录不在就会退化成"每次启动换一个 id"的临时身份。
 mkdirSync(profile.dir, { recursive: true })
@@ -59,7 +63,7 @@ const relay = new RelayClient({
   onState: (leafId, state, message) =>
     send(IpcChannel.SessionStateChanged, { leafId, state, message }),
   onExit: (leafId, exitCode) => send(IpcChannel.SessionExit, { leafId, exitCode }),
-  onAdopted: (leafId, sessionId, cols, rows, owned, index, node, owner) =>
+  onAdopted: (leafId, sessionId, cols, rows, owned, index, node, owner, title) =>
     send(IpcChannel.SessionAdopted, {
       leafId,
       sessionId,
@@ -68,13 +72,15 @@ const relay = new RelayClient({
       owned,
       index,
       node,
-      owner
+      owner,
+      title
     }),
   onError: (code, message) => send(IpcChannel.RelayError, { code, message }),
   onOwned: (leafId, owned) => send(IpcChannel.SessionOwned, { leafId, owned }),
   onRemoved: (leafId) => send(IpcChannel.SessionRemoved, { leafId }),
   onResized: (leafId, cols, rows) => send(IpcChannel.SessionResized, { leafId, cols, rows }),
   onIndexed: (leafId, index) => send(IpcChannel.SessionIndexed, { leafId, index }),
+  onRenamed: (leafId, title) => send(IpcChannel.SessionRenamed, { leafId, title }),
   onRoomClosed: (reason, peerName, byMe) =>
     send(IpcChannel.RelayRoomClosed, { reason, peerName, byMe }),
 })
@@ -392,6 +398,15 @@ function registerIpc(): void {
   ipcMain.handle(IpcChannel.SessionClose, (_event, leafId: string) => {
     relay.close(leafId)
   })
+
+  // 改名：只发意图，标题由 relay 统一推回来（自己这一端也一样），
+  // 这样"我改的"和"对面改的"落在同一个值上。
+  ipcMain.on(IpcChannel.SessionRename, (_event, payload: { leafId: string; title: string }) => {
+    relay.rename(payload.leafId, payload.title)
+  })
+
+  ipcMain.handle(IpcChannel.SettingsGet, () => loadSettings())
+  ipcMain.handle(IpcChannel.SettingsSet, (_event, patch) => saveSettings(patch ?? {}))
 
   ipcMain.handle(IpcChannel.SessionSnapshot, () => relay.snapshot())
 

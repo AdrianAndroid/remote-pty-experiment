@@ -43,6 +43,8 @@ interface DevicesScreenProps {
   onJoin: (item: ClientInfo) => void
   /** 打开「我的通话密码」设置 */
   onPasswordSettings: () => void
+  /** 打开设置面板（终端代理等） */
+  onSettings: () => void
   /** 自己还在用默认密码 admin123 */
   passwordIsDefault?: boolean
   onExitRelay: () => void
@@ -59,6 +61,7 @@ export function DevicesScreen({
   error,
   onJoin,
   onPasswordSettings,
+  onSettings,
   passwordIsDefault = false,
   onExitRelay,
   onReload,
@@ -105,6 +108,14 @@ export function DevicesScreen({
             }
           >
             我的密码{passwordIsDefault ? ' · 默认' : ''}
+          </button>
+          <button
+            type="button"
+            className="devices__ghost"
+            onClick={onSettings}
+            title="设置：终端代理（新开的终端走 Clash）等"
+          >
+            设置
           </button>
           <button type="button" className="devices__ghost" onClick={onReload} title="重新拉一次在线列表">
             刷新

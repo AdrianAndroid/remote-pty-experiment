@@ -12,6 +12,8 @@ import { StringDecoder } from 'node:string_decoder'
 import * as pty from 'node-pty'
 import WebSocket from 'ws'
 
+import { proxyEnv } from '../main/settings'
+
 const RING_BYTES = 256 * 1024
 /** 攒到这么多字节就暂停读 PTY，避免慢链路把内存吃光。 */
 const QUEUE_HIGH = 4 * 1024 * 1024
@@ -279,6 +281,9 @@ function childEnv(): Record<string, string> {
   env.TERM = 'xterm-256color'
   env.COLORTERM = 'truecolor'
   env.TERM_PROGRAM = 'rpty'
+  // 设置里开了终端代理就往环境里塞（只影响新开的会话）：
+  // 终端里 git clone / curl 走它，而不是靠用户每次手敲 export。
+  Object.assign(env, proxyEnv())
   return env
 }
 

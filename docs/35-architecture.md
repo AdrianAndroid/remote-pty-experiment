@@ -163,6 +163,31 @@ client enterRoom()：activeNode=null、清空本地会话表、resyncSessions
 
 **(c) 断线重连（四层各自独立，见 §3.3）**
 
+### 1.8 设置与终端代理（只管 PTY，不管 rpty 自己的 WSS）
+
+设置是**客户端级**偏好，不走 relay、不参与同步，每台机器各存各的：
+
+```
+<userData>/settings.json   0600   { proxy: { enabled, url, noProxy } }
+```
+
+| 谁写谁读 | 路径 |
+| --- | --- |
+| 主进程（IPC `settings:get` / `settings:set`） | `app.getPath('userData')`，启动时写进 `RPTY_USER_DATA` |
+| 宿主 sidecar（`agent/session.ts` 的 `childEnv()`） | 读同一个 `RPTY_USER_DATA`，取 `proxyEnv()` |
+| 在没有该变量时（比如直接跑 agent） | `settings.ts` 按平台推 `<默认配置目录>/rpty-desktop` |
+
+要点：
+
+- **`src/main/settings.ts` 不 import electron**。sidecar 是拿 Electron 当 Node 跑的独立进程，
+  一 import 就炸；靠环境变量传目录，两边读同一份文件。
+- 代理只作用在**新 spawn 的 PTY**：`HTTP_PROXY/HTTPS_PROXY/ALL_PROXY`（大小写两套）+ `NO_PROXY`。
+  已经在跑的 shell 不改道 —— 一半走代理一半不走，比不生效更难排查。
+- 默认值 `http://127.0.0.1:7897` 是 Clash 的混合端口。**终端开在别的机器上时，
+  127.0.0.1 指的是那台机器自己**：要在设置里填跑 Clash 那台的局域网地址，并在 Clash 里开允许局域网连接。
+- rpty 自己的 `wss://` 控制连接不受这项设置影响（它走系统网络；真要提速得另外做 WS 代理）。
+
+
 ---
 
 ## 2. 客户端是怎么隔离的
@@ -354,6 +379,26 @@ connecting ──SESSION_CREATED──▶ active ──ctl/data 断──▶ dis
 
 标签的 `title` 统一是 `终端 N`（`tabTitle(index)`），房间里再叠一个「自己共享 / 对方共享」的角标（按 `session.node === 我的宿主 node` 算）。用户改名后 `renamed=true`，此后 relay 的编号不再覆盖它。
 
+### 3.8 标签名字：relay 是唯一权威
+
+名字和大编号一样，只有一份真值，放在 relay：
+
+```
+Session.title        ≤24 字，清洗掉控制字符、折叠空白
+信令 SESSION_RENAME  {session_id, title}
+权限                 _session_visible —— 「看不见这个终端」的人「也改不了它」
+广播                 改完 _save_state()，给所有看得见它的人各推一条（含发起者自己）
+列表                 decorate_sessions 每行补 title；重连/新加入/relay 重启都靠它对齐
+```
+
+客户端刻意**不做本地乐观更新**：`rename()` 只发意图，标题等 `SESSION_RENAME` 回执再落。
+理由和编号一样——两边各写一份，迟早出现"我这里是「构建日志」，他那里还是「终端 4」"。
+
+标题优先级（三处渲染路径必须一致）：**relay 回执 / 列表带的 title > 本机 `readTabStore` 记忆 > `终端 N`**。
+本轮踩到的坑：启动快照（`snapshotSessions()`）这条路径漏了 title，重连回来的端会退回「终端 N」，
+而另一端正显示新名字 —— 三处（`applySnapshot` / `onAdopted` / `onRenamed`）现在共用同一套优先级。
+
+
 ---
 
 ## 4. 还有啥你没想到的
@@ -499,6 +544,14 @@ relay 挂了 = 所有连接断、所有房间关（30s 后 PTY 销毁）。当�
 
 `session.ts` 里 `powershell.exe`、命名管道、`conpty` 的分支都写了，但从未在 Windows 上跑过；`release/mac-arm64/rpty.app` 没签名；升级靠手动装包（`Sparkle 2` 讨论过没落地）。
 
+### P2-23 终端代理的三个边界（用户已知，但要知道）
+
+1. **只对新 PTY 生效**：改设置不动已经在跑的 shell，用户可能以为"开了就好"。
+2. **跨机要手填局域网地址**：在 A 机设的 `127.0.0.1:7897` 对 B 机的 PTY 毫无意义（指的是 B 自己）。
+   面板里写了这句，但没法替他打通 A 的 Clash —— 需要 A 允许局域网连接 + B 填 A 的地址。
+3. **只管 PTY，不管 rpty 自己**：`wss://rpty.zhaojian.xin` 走系统网络。真要代理 WS，
+   得在 main 里给 `ws` 配 agent / 或做本地转发 —— 本轮没做。
+
 ### P1-21 幽灵房间：房间的"生"和"死"不在同一个人手上（本轮已兜底）
 
 房间是 relay 内存里的一个对象，成员是两条活连接。但**"这间房该不该活着"没有任何一方拥有权威**：
@@ -545,13 +598,14 @@ relay 挂了 = 所有连接断、所有房间关（30s 后 PTY 销毁）。当�
 
 ```
 server/relay.py                     1917  中继：鉴权/在线表/可见性/发号/房间/数据面/落盘
-tests/test_relay.py                 1041  50 个用例，FakeWS 驱动，覆盖串台/房间/可见性/数据面
+tests/test_relay.py                 1140  56 个用例，FakeWS 驱动，覆盖串台/房间/可见性/数据面
 apps/desktop/src/
   main/index.ts                      463  窗口、菜单、35 条 IPC、profile、sidecar 生命周期
   main/relay-client.ts              1654  信令状态机、会话表、房间、四层重连、心跳
   main/profile.ts                    141  profile 解析/播种（一个目录 = 一个客户端）
   main/password.ts                    52  通话密码（明文 0600，默认 admin123）
   main/store.ts                       74  relay 地址 / token / 只读 / 宿主开关
+  main/settings.ts                    ~90  代理设置（不 import electron，靠 RPTY_USER_DATA）
   main/agent-host.ts                 130  sidecar 拉起、重启退避、日志截断
   agent/agent.ts                     406  /agent 信令、PTY 生命周期、快照、HOST_EXIT
   agent/session.ts                   301  node-pty、ring 256KB、背压、数据通道重连
@@ -583,7 +637,7 @@ openspec/changes/                         每个功能的变更单（先立 chan
 ### 6.3 本地验证命令
 
 ```bash
-# relay 单元测试（50 个）
+# relay 单元测试（56 个）
 /tmp/rpty-venv/bin/python -m unittest discover -s tests
 
 # 生产状态

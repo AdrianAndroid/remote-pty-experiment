@@ -5,6 +5,8 @@
  * 只有一个终端在画。
  */
 
+import { useState } from 'react'
+
 import type { ConnectionPhase } from '../../../shared/ipc'
 import type { SessionState } from '../../../shared/protocol'
 
@@ -46,6 +48,8 @@ interface SessionListProps {
   onCreate: () => void
   onClose: (id: string) => void
   onRename: (id: string, title: string) => void
+  /** 打开设置面板（左下角 ⚙）：终端代理等 */
+  onSettings: () => void
   onToggle: () => void
   onToggleReadOnly: () => void
   /** 离开这个客户端（撤画面回列表），不是断中继 */
@@ -79,6 +83,7 @@ export function SessionList({
   onCreate,
   onClose,
   onRename,
+  onSettings,
   onToggle,
   onToggleReadOnly,
   onDisconnect,
@@ -88,6 +93,8 @@ export function SessionList({
   backLabel = '客户端'
 }: SessionListProps): React.JSX.Element {
   const online = phase === 'online' && agentOnline
+  // 正在改名的那个标签（只有一个）：{ id, value }
+  const [editing, setEditing] = useState<{ id: string; value: string } | null>(null)
 
   return (
     <aside className={collapsed ? 'sidebar sidebar--collapsed' : 'sidebar'}>
@@ -154,7 +161,16 @@ export function SessionList({
       )}
 
       <ul className="tablist">
-        {sessions.map((session, index) => (
+        {sessions.map((session, index) => {
+          // 标签改名：回车/失焦提交，Esc 放弃。
+          // 只把意图发给 relay，标题等 SESSION_RENAME 回执再落 —— 两端看到的永远是同一个值。
+          const commitRename = (): void => {
+            if (!editing) return
+            const next = editing.value.trim()
+            setEditing(null)
+            if (next && next !== session.title) onRename(session.id, next)
+          }
+          return (
           <li key={session.id}>
             <button
               type="button"
@@ -166,10 +182,7 @@ export function SessionList({
                 .filter(Boolean)
                 .join(' ')}
               onClick={() => onSelect(session.id)}
-              onDoubleClick={() => {
-                const next = window.prompt('重命名标签', session.title)
-                if (next && next.trim()) onRename(session.id, next.trim())
-              }}
+              onDoubleClick={() => setEditing({ id: session.id, value: session.title })}
               title={`${session.title} · ${
                 room
                   ? session.node && ownNode && session.node === ownNode
@@ -181,11 +194,32 @@ export function SessionList({
               } · ${STATE_LABEL[session.state]}${index < 9 ? ` · ⌘${index + 1}` : ''}`}
             >
               <span className={`led led--${session.state}`} />
-              {!collapsed && (
-                <span className={session.owned ? 'tab__title' : 'tab__title tab__title--mirror'}>
-                  {session.title}
-                </span>
-              )}
+              {!collapsed &&
+                (editing?.id === session.id ? (
+                  <input
+                    className="tab__rename"
+                    value={editing.value}
+                    maxLength={24}
+                    autoFocus
+                    spellCheck={false}
+                    onClick={(event) => event.stopPropagation()}
+                    onChange={(event) => setEditing({ id: session.id, value: event.target.value })}
+                    onBlur={commitRename}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault()
+                        commitRename()
+                      } else if (event.key === 'Escape') {
+                        event.preventDefault()
+                        setEditing(null)
+                      }
+                    }}
+                  />
+                ) : (
+                  <span className={session.owned ? 'tab__title' : 'tab__title tab__title--mirror'}>
+                    {session.title}
+                  </span>
+                ))}
               {!collapsed && room && (
                 <span
                   className={
@@ -219,7 +253,8 @@ export function SessionList({
               )}
             </button>
           </li>
-        ))}
+          )
+        })}
       </ul>
 
       <button type="button" className="newtab" onClick={onCreate} title="新建终端 ⌘T">
@@ -241,6 +276,17 @@ export function SessionList({
         <span className="modebtn__dot" />
         {!collapsed && <span>{readOnly ? '只读' : '可操作'}</span>}
         {!collapsed && <kbd>⌘⇧L</kbd>}
+      </button>
+
+      <button
+        type="button"
+        className="modebtn"
+        onClick={onSettings}
+        title="设置：终端代理（新开的终端走 Clash）等"
+      >
+        <span className="modebtn__dot" />
+        {!collapsed && <span>设置</span>}
+        {!collapsed && <kbd>⚙</kbd>}
       </button>
 
       <button

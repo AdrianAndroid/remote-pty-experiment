@@ -627,6 +627,78 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         # 回来的这一端也要收到 ROOM_OPEN，否则它的界面会停在列表上
         self.assertTrue(again.last("ROOM_OPEN")["resumed"])
 
+    async def test_session_rename_is_shared_in_room(self) -> None:
+        """房间里改名：名字落在 relay 的会话上，两端拿到同一个标题。"""
+        agent = await self.agent("n1")
+        a = await self.client("c1", host="n1")
+        b = await self.client("c2", host="n1")
+        await self.open_room(a, "c1", b, "c2")
+        await self.create(a, sid="r1", token="t1")
+        await self.feed(
+            agent,
+            {
+                "type": "SESSION_LIST",
+                "sessions": [{"session_id": "r1", "data_token": "t1", "cols": 80, "rows": 24}],
+            },
+        )
+
+        # 前后空白会被清掉：名字是要显示在 240px 左栏里的
+        await self.feed(a, {"type": "SESSION_RENAME", "session_id": "r1", "title": "  构建  "})
+
+        self.assertEqual(self.relay.sessions["r1"].title, "构建")
+        self.assertEqual(a.last("SESSION_RENAME")["title"], "构建", "改的人自己也要收到回执")
+        self.assertEqual(b.last("SESSION_RENAME")["title"], "构建", "对方必须同步")
+        # 下一次列表里也要带着名字，重连/新挂上来的端才显示得对
+        await self.feed(
+            agent,
+            {
+                "type": "SESSION_LIST",
+                "sessions": [{"session_id": "r1", "data_token": "t1", "cols": 80, "rows": 24}],
+            },
+        )
+        titles = {row["session_id"]: row["title"] for row in a.last("SESSION_LIST")["sessions"]}
+        self.assertEqual(titles["r1"], "构建")
+
+    async def test_session_rename_outside_visibility_is_forbidden(self) -> None:
+        """看不见的终端也改不了名：可见性是唯一判据。"""
+        agent = await self.agent("n1")
+        a = await self.client("c1", host="n1")
+        outsider = await self.client("c3", host="")
+        await self.create(a, sid="p1", token="t1")
+        await self.feed(
+            agent,
+            {
+                "type": "SESSION_LIST",
+                "sessions": [{"session_id": "p1", "data_token": "t1", "cols": 80, "rows": 24}],
+            },
+        )
+
+        await self.feed(outsider, {"type": "SESSION_RENAME", "session_id": "p1", "title": "偷改"})
+        self.assertEqual(outsider.last("ERROR")["code"], "forbidden")
+        self.assertEqual(self.relay.sessions["p1"].title, "")
+
+        # 空名字/纯空白不允许
+        await self.feed(a, {"type": "SESSION_RENAME", "session_id": "p1", "title": "   "})
+        self.assertEqual(a.last("ERROR")["code"], "empty_title")
+
+    async def test_session_rename_survives_restart(self) -> None:
+        """名字落盘：relay 重启后标签不打回「终端 N」。"""
+        agent = await self.agent("n1")
+        a = await self.client("c1", host="n1")
+        await self.create(a, sid="p1", token="t1")
+        await self.feed(
+            agent,
+            {
+                "type": "SESSION_LIST",
+                "sessions": [{"session_id": "p1", "data_token": "t1", "cols": 80, "rows": 24}],
+            },
+        )
+        await self.feed(a, {"type": "SESSION_RENAME", "session_id": "p1", "title": "日志"})
+        self.assertEqual(self.relay.sessions["p1"].title, "日志")
+
+        again = relay.Relay(TOKEN)  # 同一个状态文件（RPTY_STATE_FILE）
+        self.assertEqual(again.sessions["p1"].title, "日志")
+
     async def test_stale_room_pointer_does_not_block_join(self) -> None:
         """指针指向一间已经不在的房间：不能被判成「对方在通话中」。
 

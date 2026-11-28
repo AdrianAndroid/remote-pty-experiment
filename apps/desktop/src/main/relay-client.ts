@@ -123,6 +123,8 @@ interface RemoteSession {
   owner: string
   /** relay 给定的编号（房间一套、私有桌面一套）。0 = 还没定号。 */
   index: number
+  /** 用户起的名字（空 = 没改过，界面用「终端 N」）。由 relay 保管，两端一致。 */
+  title: string
   /** 本端第一次看到这个会话的时间。列表还没回来时不急着判它死了。 */
   createdAt: number
 }
@@ -140,7 +142,8 @@ export interface RelayHandlers {
     owned: boolean,
     index: number,
     node: string,
-    owner: string
+    owner: string,
+    title: string
   ): void
   onError(code: string, message: string): void
   /** 会话归属变了（relay 告诉了我们谁是主人，或者别的窗口关了它）。 */
@@ -149,6 +152,8 @@ export interface RelayHandlers {
   onResized(leafId: string, cols: number, rows: number): void
   /** relay 给会话定号了：标签标题用它，两端显示同一个「终端 N」。 */
   onIndexed(leafId: string, index: number): void
+  /** 这条终端改名了（可能是对方改的）：两端标题必须一起变。 */
+  onRenamed(leafId: string, title: string): void
   /** 整个节点的终端都没了（宿主退出 / 离线超时）：标签要真删掉，不是变灰。 */
   onRemoved(leafId: string): void
   /** 房间关了（对方离开 / 我主动离开 / 宽限超时）：带原因、对方名字、是不是我走的。 */
@@ -918,6 +923,18 @@ export class RelayClient {
         break
       }
 
+      case 'SESSION_RENAME': {
+        // 名字由 relay 保管：这里只负责把两端标题对齐（对方改的也走这条）。
+        const sid = String(msg.session_id ?? '')
+        const session = this.bySessionId.get(sid)
+        if (!session) break
+        const title = String(msg.title ?? '')
+        if (title === session.title) break
+        session.title = title
+        this.handlers.onRenamed(session.leafId, title)
+        break
+      }
+
       case 'SESSION_CLOSED': {
         // 创建端点了 ×：宿主上那块 PTY 已经没了，标签跟着消失。
         const sid = String(msg.session_id ?? '')
@@ -1134,6 +1151,12 @@ export class RelayClient {
             this.handlers.onResized(existing.leafId, cols, rows)
           }
         }
+        // 名字也存在 relay 上：换端重连、或者对方刚改过名，都以列表里这份为准。
+        const relayTitle = String(entry.title ?? '')
+        if (relayTitle !== existing.title) {
+          existing.title = relayTitle
+          this.handlers.onRenamed(existing.leafId, relayTitle)
+        }
         // 列表里还有它，说明之前那次「消失」只是列表晚到，把假死拉回来。
         if (existing.state === 'exited') {
           existing.state = 'active'
@@ -1149,7 +1172,8 @@ export class RelayClient {
         Number(entry.rows ?? 24) || 24,
         Number(entry.index ?? 0) || 0,
         node,
-        ownerId
+        ownerId,
+        String(entry.title ?? '')
       )
     }
 
@@ -1229,7 +1253,8 @@ export class RelayClient {
     rows: number,
     index: number,
     node = '',
-    ownerId = ''
+    ownerId = '',
+    title = ''
   ): void {
     // 镜像会话直接用 sessionId 当 leafId：它本来就在全局唯一，不需要再造一个。
     const leafId = sessionId
@@ -1248,6 +1273,7 @@ export class RelayClient {
       owner: ownerId || this.clientId,
       node,
       index,
+      title,
       createdAt: Date.now()
     }
     this.sessions.set(leafId, session)
@@ -1262,7 +1288,8 @@ export class RelayClient {
       session.owned,
       index,
       node,
-      session.owner
+      session.owner,
+      title
     )
     this.openData(session)
   }
@@ -1320,6 +1347,7 @@ export class RelayClient {
       owner: this.room ? '' : this.clientId,
       node: nodeId,
       index: 0,
+      title: '',
       createdAt: Date.now()
     }
     this.sessions.set(leafId, session)
@@ -1382,6 +1410,20 @@ export class RelayClient {
     if (session.state === 'active' || session.state === 'disconnected') {
       this.sendSignal({ type: 'SESSION_RESIZE', session_id: session.sessionId, cols, rows })
     }
+  }
+
+  /**
+   * 给一条终端改名。relay 是名字的权威：这里只发意图，
+   * 真正的标题由 SESSION_RENAME 回来时统一落（自己这一端也一样），
+   * 这样"我改了、对面也改了"永远是同一个值。
+   */
+  rename(leafId: string, title: string): void {
+    const session = this.sessions.get(leafId)
+    if (!session) return
+    const clean = title.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 24)
+    if (!clean) return
+    if (clean === session.title) return
+    this.sendSignal({ type: 'SESSION_RENAME', session_id: session.sessionId, title: clean })
   }
 
   close(leafId: string): void {
@@ -1483,6 +1525,8 @@ export class RelayClient {
     owned: boolean
     owner: string
     index: number
+    node?: string
+    title?: string
   }> {
     return [...this.sessions.values()]
       .filter((session) => session.state !== 'exited')
@@ -1494,7 +1538,8 @@ export class RelayClient {
         owned: session.owned,
         owner: session.owner,
         index: this.indexLeaves.get(session.sessionId) ?? 0,
-        node: session.node
+        node: session.node,
+        title: session.title
       }))
   }
 

@@ -109,6 +109,8 @@ VIEWER_QUEUE_BYTES = 8 * 1024 * 1024
 ROOM_GRACE_SECONDS = 30.0
 # 房间巡检间隔：只有它能把"没人认领的房间"清掉
 ROOM_SWEEP_SECONDS = 5.0
+# 终端标签名字上限：左栏只有 240px，再长就被省略号吃光了
+SESSION_TITLE_MAX = 24
 # 邀请的有效期：过期的邀请不该还能被同意 —— 那等于可以替十分钟前的自己决定。
 # 通话密码：默认值故意写死在两边（客户端缺省、服务端只用来算"是不是还在用默认密码"）。
 # 服务端只存 PBKDF2 哈希，不存明文、不落盘。轮数取 120k：一次握手几毫秒，暴力试也没那么便宜。
@@ -185,6 +187,10 @@ class Session:
     rows: int = 0
     # 归属是"认领"来的（不是真的由某个客户端创建）。换主人时只迁移这些。
     claimed: bool = False
+    # 用户改过的名字（空 = 还没改过，界面用「终端 N」）。
+    # 存在 relay 上、跟着 session 落盘，两端看到的是同一个标题 ——
+    # 只改本地的话，房间里一边叫「构建」，另一边还是「终端 3」。
+    title: str = ""
 
 
 @dataclass
@@ -487,6 +493,10 @@ class Relay:
             if sid and room_id and str(room_id) in self.rooms:
                 self._ensure_session(str(sid)).room = str(room_id)
 
+        for sid, title in (data.get("titles") or {}).items():
+            if sid and isinstance(title, str) and title.strip():
+                self._ensure_session(str(sid)).title = title.strip()[:SESSION_TITLE_MAX]
+
         self._room_seq = max(
             (
                 int(room.id[1:])
@@ -544,6 +554,8 @@ class Relay:
                         "session_room": {
                             s.id: s.room for s in self.sessions.values() if s.room
                         },
+                        # 名字是用户起的，重启不能丢：否则一轮发布就把所有标签打回「终端 3」
+                        "titles": {s.id: s.title for s in self.sessions.values() if s.title},
                         "scope_seq": self.scope_seq,
                     },
                     f,
@@ -902,6 +914,47 @@ class Relay:
         # 列表上的「默认密码」标记要跟着变
         await self.broadcast_clients()
 
+    @staticmethod
+    def _clean_title(raw: Any) -> str:
+        """标签名：去掉控制字符（终端标题里混进 \x1b 会把界面搞乱），截 24 字。"""
+        text = "".join(ch for ch in str(raw or "") if ch.isprintable())
+        return " ".join(text.split())[:SESSION_TITLE_MAX]
+
+    async def _handle_session_rename(
+        self, ws: Any, client: Client, msg: Dict[str, Any]
+    ) -> None:
+        """给一条终端改名：名字存在 relay 上，再推给所有看得见它的人。
+
+        改的是**会话**不是标签：两端各自有一份标签视图，只有把名字落在
+        同一个 Session 上，房间里「构建」才不会一边有一边没有。
+        权限用 `_session_visible` —— 跟"能不能看见"同一个判据，
+        看不见的终端自然也改不了名。
+        """
+        sid = str(msg.get("session_id") or "")
+        if not sid:
+            await self._error(ws, "no_session", "没说要改哪一条终端")
+            return
+        session = self.sessions.get(sid)
+        if session is None:
+            await self._error(ws, "no_session", "这条终端已经不在了")
+            return
+        if not client.id or not self._session_visible(client.id, session):
+            await self._error(ws, "forbidden", "这条终端不在你的可见范围里")
+            return
+        title = self._clean_title(msg.get("title"))
+        if not title:
+            await self._error(ws, "empty_title", "名字不能为空")
+            return
+        if title == session.title:
+            return
+        session.title = title
+        self._save_state()
+        LOG.info("终端改名 %s -> %s（by %s）", sid[:8], title, (client.id or "-")[:8])
+        payload = {"type": "SESSION_RENAME", "session_id": sid, "title": title}
+        for other in list(self.clients.values()):
+            if other.id and self._session_visible(other.id, session):
+                await self._send_to_client(other.id, payload)
+
     async def _handle_room_join(self, ws: Any, client: Client, msg: Dict[str, Any]) -> None:
         """密码对了就建房 —— 中间不再有"对方同意"这一步。
 
@@ -1007,7 +1060,7 @@ class Relay:
                 sid = str(item.get("session_id") or "")
                 session = self.sessions.get(sid) if sid else None
                 if session is not None and session.room:
-                    rows.append({**item, "owner": ""})
+                    rows.append({**item, "owner": "", "title": session.title})
                     continue
                 owner = session.owner if session is not None else ""
                 # 认领必须同时满足「我是主窗口」和「这台机器是我的宿主」。
@@ -1021,7 +1074,7 @@ class Relay:
                         owner = session.owner
                         claimed = True
                         LOG.info("无主会话认领 sid=%s -> %s", sid[:8], owner[:8])
-                rows.append({**item, "owner": owner})
+                rows.append({**item, "owner": owner, "title": session.title if session else ""})
             else:
                 rows.append(item)
         if claimed:
@@ -1382,6 +1435,10 @@ class Relay:
 
         if msg_type == "ROOM_JOIN":
             await self._handle_room_join(ws, client, msg)
+            return
+
+        if msg_type == "SESSION_RENAME":
+            await self._handle_session_rename(ws, client, msg)
             return
 
         if msg_type == "ROOM_LEAVE":
