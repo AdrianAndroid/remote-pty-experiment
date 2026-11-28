@@ -1076,6 +1076,23 @@ code {
   color: #ffc45c;
 }
 
+/* 「在哪台机器上开终端」：每个选项是一整行按钮，标题 + 一句说明 */
+.modal__choice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  width: 100%;
+  margin-top: 10px;
+  text-align: left;
+}
+
+.modal__choice-hint {
+  font-size: 11px;
+  line-height: 1.5;
+  opacity: 0.72;
+}
+
 /* 还在用默认密码：这条入口要显眼，不然等于把门虚掩着没人管 */
 .devices__ghost--warn {
   color: #ffc45c;

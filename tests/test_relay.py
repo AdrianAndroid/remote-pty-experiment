@@ -308,8 +308,8 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         rows = again.last("SESSION_LIST")["sessions"]
         self.assertEqual([row["session_id"] for row in rows], ["s1"])
 
-    async def test_room_open_borrows_existing_private_sessions(self) -> None:
-        """点「邀请」要的是「两边合到一处」：已经在跑的私有终端跟着进房间。"""
+    async def test_room_open_does_not_pull_private_sessions(self) -> None:
+        """点进对方机器只看到那台机器：建房不搬私有终端，对面一行都不该冒出来。"""
         agent = await self.agent("n1")
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
@@ -330,14 +330,20 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
 
         session = self.relay.sessions["s1"]
         room_id = self.relay.clients["c1"].room
-        self.assertEqual(session.room, room_id)
-        self.assertEqual(session.owner, "c1", "借进来的终端仍记着原主人，散场要还回去")
-        self.assertIn("s1", self.relay.rooms[room_id].borrowed)
-        rows = b.last("SESSION_LIST")["sessions"]
-        self.assertEqual([row["session_id"] for row in rows], ["s1"])
+        self.assertEqual(session.room, "", "私有终端不该被搬进房间")
+        self.assertEqual(session.owner, "c1")
+        self.assertNotIn("s1", self.relay.rooms[room_id].borrowed)
+        self.assertEqual(
+            b.last("SESSION_LIST")["sessions"], [], "对面不该看到别人机器上的私有终端"
+        )
+        self.assertEqual(
+            [row["session_id"] for row in a.last("SESSION_LIST")["sessions"]],
+            ["s1"],
+            "自己本机原来的终端照旧还在自己桌面上",
+        )
 
-    async def test_room_close_returns_borrowed_sessions_to_owner(self) -> None:
-        """散场不杀进程：借进来的终端回到原主人的私有桌面，房间里的人再也看不见。"""
+    async def test_room_close_leaves_outside_private_sessions_alone(self) -> None:
+        """散场只管房间自己的终端：建房之前就在跑的私有终端从头到尾不受影响。"""
         agent = await self.agent("n1")
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
@@ -357,7 +363,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(a, {"type": "ROOM_LEAVE"})
         await self.settle()
 
-        self.assertEqual(agent.of_type("SESSION_CLOSE"), [], "借来的终端不该被关房杀掉")
+        self.assertEqual(agent.of_type("SESSION_CLOSE"), [], "房间外的终端不该被关房杀掉")
         session = self.relay.sessions["s1"]
         self.assertEqual(session.room, "")
         self.assertEqual(session.owner, "c1")
@@ -899,37 +905,6 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(viewer.closed[0], 4009, "积压超限的 viewer 要被断开")
         self.assertEqual(self.relay.viewers, {}, "断开后不该再留着它的队列")
-
-    async def test_borrowed_channel_survives_room_close(self) -> None:
-        """借来的终端散场：只踢 viewer，通道和 node 必须留着。
-
-        真机踩到的 bug：上一版这里连通道一起 pop，agent 侧连接却还活着 →
-        下次进房的新 viewer 挂在一个不知道 node 的新通道上，relay 不会向
-        agent 要快照，shell 又空闲没有增量 —— 用户看到的是一块永远空白的终端。
-        """
-        agent = await self.agent("n1")
-        a = await self.client("c1", host="n1")
-        b = await self.client("c2", host="n1")
-        await self.create(a, sid="s1", token="t1")  # 建房之前就有的私有终端 → 被借用
-        await self.open_room(a, "c1", b, "c2")
-        await self.open_agent_data("t1")
-        viewer = await self.open_viewer("t1", "c1")
-        await self.answer_snapshots(agent, b"$ ")
-
-        await self.feed(a, {"type": "ROOM_LEAVE"})
-        self.assertEqual(viewer.closed[0], 4008, "房间里的 viewer 要被请出去")
-        self.assertIn("t1", self.relay.channels, "借来的通道不能跟着房间一起摘")
-        self.assertEqual(self.relay.channels["t1"].node, "n1", "通道的 node 归属要留住")
-        self.assertIn("s1", self.relay.sessions, "借来的 PTY 不该被杀")
-
-        # 再开一间房、还是借用同一台终端：新 viewer 必须重新拿到快照，而不是干等增量
-        before = len(agent.of_type("VIEWER_JOINED"))
-        await self.open_room(a, "c1", b, "c2")
-        v2 = await self.open_viewer("t1", "c2")
-        self.assertEqual(len(agent.of_type("VIEWER_JOINED")), before + 1)
-        await self.answer_snapshots(agent, b"PROMPT")
-        self.assertIn(b"PROMPT", v2.binary(), "新进房的人要看到当前屏幕，不能黑着")
-        self.assertIsNone(v2.closed, "合法观看者不该被拒")
 
     async def test_data_plane_rejects_viewer_without_identity(self) -> None:
         """拿着 data_token 直连、不说自己是谁 —— 拒。"""

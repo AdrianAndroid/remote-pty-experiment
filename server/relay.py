@@ -646,16 +646,9 @@ class Relay:
             client = self.clients.get(cid)
             if client is not None:
                 client.room = room.id
-        # 两人已有的私有终端跟着进房间：点「邀请」要的就是「两边合到一处」，
-        # 不是进一个空房间再让对面现开一个。借来的散场时还给原主人，进程不杀。
-        for cid in (a, b):
-            for session in list(self.sessions.values()):
-                if session.room or session.owner != cid:
-                    continue
-                session.room = room.id
-                room.sessions.add(session.id)
-                room.borrowed.add(session.id)
-
+        # 不搬私有终端进房间。点进对方机器看到的是「那台机器」，本机原来开着的终端
+        # 不该跟着跳进来，对面的私有终端也不该被顺手暴露 —— 真机上正是这一条让
+        # 台式机客户端里冒出了另一台 Mac 的终端。房间从空开始，只装房间里新开的终端。
         self._save_state()
 
         for cid in (a, b):

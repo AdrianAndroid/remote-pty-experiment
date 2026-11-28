@@ -1133,9 +1133,12 @@ export class RelayClient {
     const online = this.nodes.filter((n) => n.online)
     let nodeId = target ?? ''
     if (!nodeId && this.room) {
-      // 房间里：优先开在自己的机器上（那是我的 shell），自己没有宿主就开在对方的。
+      // 房间里：优先开在对方的机器上 —— 点进谁的机器，新建的终端就该落在谁的机器上。
+      // 真机踩过：以前优先自己宿主，控制端点「新建终端」开出来的是本机 shell。
+      const peer = this.room.peer.host ?? ''
+      const peerOnline = peer && online.some((n) => n.node === peer) ? peer : ''
       const own = online.find((n) => n.node === this.hostNode)?.node ?? ''
-      nodeId = own || this.room.peer.host || ''
+      nodeId = peerOnline || own
       if (!nodeId) return { ok: false, error: '双方宿主都不在线，开不了终端' }
     }
     if (!nodeId) {

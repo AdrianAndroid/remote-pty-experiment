@@ -124,6 +124,8 @@ export default function App(): React.JSX.Element {
   const [joinBusy, setJoinBusy] = useState(false)
   /** 「我的密码」设置弹窗 */
   const [passwordOpen, setPasswordOpen] = useState(false)
+  /** 新建终端时「在哪台机器上开」的选择框；null = 没开 */
+  const [createPicker, setCreatePicker] = useState<CreateTargetOption[] | null>(null)
   /** 配对请求的超时计时：relay 不回话时也得把「连接中…」收掉，不能一直转 */
   const joinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -429,7 +431,7 @@ export default function App(): React.JSX.Element {
 
   // ---------------------------------------------------------- 会话操作
 
-  const createSession = useCallback(async () => {
+  const createSession = useCallback(async (targetNode?: string) => {
     if (sessionsRef.current.length >= MAX_SESSIONS) {
       setError(`最多 ${MAX_SESSIONS} 个终端`)
       return
@@ -452,14 +454,14 @@ export default function App(): React.JSX.Element {
           state: 'connecting',
           owned: true,
           owner: roomNow ? '' : myClientIdRef.current,
-          node: privateNodeRef.current ?? undefined,
+          node: targetNode ?? privateNodeRef.current ?? undefined,
           order: maxOrder + 1
         }
       ]
     })
     setActiveId(leafId)
-    // 房间里不指定 target：主进程按「先自己宿主、再对方宿主」挑，用户不用选机器。
-    const target = roomNow ? undefined : (privateNodeRef.current ?? undefined)
+    // 房间里的机器由用户在弹窗里选（对方优先）；私有桌面就是自己这台。
+    const target = targetNode ?? (roomNow ? undefined : (privateNodeRef.current ?? undefined))
     const result = await window.rpty.create({ leafId, cols, rows, target })
     if (!result.ok) {
       setSessions((prev) => prev.filter((item) => item.id !== leafId))
@@ -473,6 +475,50 @@ export default function App(): React.JSX.Element {
       )
     }
   }, [])
+
+  /**
+   * 新建终端：先决定「在哪台机器上开」。
+   *
+   * 房间里有两台机器可选时必须问一句 —— 以前不问，控制端点「新建终端」直接
+   * 开在自己的宿主上，用户以为在操作对方机器，看到的却是本机 shell。
+   */
+  const requestCreate = useCallback(async () => {
+    const roomNow = roomRef.current
+    const nodes = (statusRef.current.nodes ?? []).filter((item) => item.online)
+    if (!roomNow) {
+      await createSession(privateNodeRef.current ?? undefined)
+      return
+    }
+    const peerNode = roomNow.peer.host
+      ? nodes.find((item) => item.node === roomNow.peer.host)
+      : undefined
+    const ownNode = ownHostNode ? nodes.find((item) => item.node === ownHostNode) : undefined
+    const options: CreateTargetOption[] = []
+    if (peerNode) {
+      options.push({
+        node: peerNode.node,
+        title: `对方的机器 · ${peerNode.name || peerNode.node}`,
+        hint: '终端开在你正连着的这台机器上，房间里两个人都能看见'
+      })
+    }
+    if (ownNode) {
+      options.push({
+        node: ownNode.node,
+        title: `我的这台机器 · ${ownNode.name || ownNode.node}`,
+        hint: '终端开在控制端本机，跑的是本机 shell'
+      })
+    }
+    if (options.length > 1) {
+      setError('')
+      setCreatePicker(options)
+      return
+    }
+    if (options.length === 0) {
+      setError('双方宿主都不在线，开不了终端')
+      return
+    }
+    await createSession(options[0].node)
+  }, [createSession, ownHostNode])
 
   const closeSession = useCallback(async (leafId: string) => {
     await window.rpty.close(leafId)
@@ -637,8 +683,8 @@ export default function App(): React.JSX.Element {
     }
   }, [leaveRoom, closeWorkspace])
 
-  const requestCreateRef = useRef(createSession)
-  requestCreateRef.current = createSession
+  const requestCreateRef = useRef(requestCreate)
+  requestCreateRef.current = requestCreate
 
   useEffect(() => {
     const offNotice = window.rpty.onNotice((text: string) => setNotice(text))
@@ -799,7 +845,7 @@ export default function App(): React.JSX.Element {
         hostname={title}
         readOnly={readOnly}
         onSelect={setActiveId}
-        onCreate={() => void createSession()}
+        onCreate={() => void requestCreate()}
         onClose={(id) => void closeSession(id)}
         onRename={renameSession}
         onToggle={() => setCollapsed((value) => !value)}
@@ -834,7 +880,7 @@ export default function App(): React.JSX.Element {
               <p className="empty__hint">
                 {room ? '按 ⌘T 在通话里开一个，两边都能看见' : '按 ⌘T 新建一个'}
               </p>
-              <button type="button" className="btn btn--primary" onClick={() => void createSession()}>
+              <button type="button" className="btn btn--primary" onClick={() => void requestCreate()}>
                 新建终端
               </button>
             </div>
@@ -850,8 +896,60 @@ export default function App(): React.JSX.Element {
         <Toast text={notice} onClose={() => setNotice('')} />
       </main>
 
+      <TargetPicker
+        options={createPicker}
+        onPick={(node) => {
+          setCreatePicker(null)
+          void createSession(node)
+        }}
+        onClose={() => setCreatePicker(null)}
+      />
     </div>
   )
+}
+
+/** 选机器：房间里新建终端要先说清楚「开在谁的机器上」。 */
+function TargetPicker({
+  options,
+  onPick,
+  onClose
+}: {
+  options: CreateTargetOption[] | null
+  onPick: (node: string) => void
+  onClose: () => void
+}): React.JSX.Element | null {
+  if (!options) return null
+  return (
+    <div className="modal" role="dialog" aria-modal="true" onClick={onClose}>
+      <div className="modal__box" onClick={(event) => event.stopPropagation()}>
+        <h2 className="modal__title">在哪台机器上开终端</h2>
+        <p className="modal__body">点进对方的机器时，默认开在对方那台；也可以选择本机。</p>
+        {options.map((option, index) => (
+          <button
+            key={option.node}
+            type="button"
+            className={index === 0 ? 'btn btn--primary modal__choice' : 'btn modal__choice'}
+            onClick={() => onPick(option.node)}
+          >
+            <strong>{option.title}</strong>
+            <span className="modal__choice-hint">{option.hint}</span>
+          </button>
+        ))}
+        <div className="modal__actions">
+          <button type="button" className="btn" onClick={onClose}>
+            取消
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** 新建终端时可选的一台机器。 */
+interface CreateTargetOption {
+  node: string
+  title: string
+  hint: string
 }
 
 /** 应用内提示条：主进程说一句就走，不弹模态框、不打断手上的操作。 */
