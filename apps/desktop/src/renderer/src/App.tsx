@@ -109,6 +109,12 @@ export default function App(): React.JSX.Element {
   const [busy, setBusy] = useState(false)
   // 主进程的提示（例如「已新建客户端」）：应用内 Toast，几秒后自己消失。
   const [notice, setNotice] = useState('')
+  /** 对方掉线后的剩余整秒；null = 不在等待状态 */
+  const [peerGoneLeft, setPeerGoneLeft] = useState<number | null>(null)
+  /** 倒计时的锚：第一次看到 half 时定下截止时间，后续 status 刷新不重置 */
+  const peerGoneUntilRef = useRef<number | null>(null)
+  /** 倒计时归零后由本端主动离开：用来抑制服务端回来的「你已离开通话」 */
+  const autoLeftRef = useRef(false)
   const [readOnly, setReadOnly] = useState(false)
   const [error, setError] = useState('')
   /** 手动断开过：连接页要显示「已断开 + 重新连接」，而不是首次配置的样子 */
@@ -344,6 +350,11 @@ export default function App(): React.JSX.Element {
       setActiveId(null)
       setPrivateNode(null)
       privateNodeRef.current = null
+      // 倒计时归零时我们已经自己走了：这条是回声，别再弹一次。
+      if (autoLeftRef.current) {
+        autoLeftRef.current = false
+        return
+      }
       setError(
         reason === 'gone'
           ? '这间通话已经结束（服务端不再认它）'
@@ -711,8 +722,42 @@ export default function App(): React.JSX.Element {
     setActiveId(null)
     setJoinTarget(null)
     setJoinError('')
+    // 新一次通话：上一间房留下的"自动离开"标记不该带进来。
+    autoLeftRef.current = false
     void window.rpty.snapshotSessions().then(applySnapshot)
   }, [roomId, applySnapshot])
+
+  // 对方掉线倒计时：锚点只定一次，按 250ms 刷到「剩余整秒」。
+  // 用 grace（relay 下发的宽限秒数）而不是写死 30，服务端改时长这里自动跟。
+  useEffect(() => {
+    if (!room || room.phase !== 'half') {
+      peerGoneUntilRef.current = null
+      setPeerGoneLeft(null)
+      return
+    }
+    if (peerGoneUntilRef.current === null) {
+      peerGoneUntilRef.current = Date.now() + Math.max(1, room.grace ?? 30) * 1000
+    }
+    const tick = (): void => {
+      const until = peerGoneUntilRef.current
+      if (until === null) return
+      setPeerGoneLeft(Math.max(0, Math.ceil((until - Date.now()) / 1000)))
+    }
+    tick()
+    const timer = window.setInterval(tick, 250)
+    return () => window.clearInterval(timer)
+  }, [room?.id, room?.phase, room?.grace])
+
+  // 倒计时归零：不停在房间里等服务端，直接结束通话回在线列表。
+  useEffect(() => {
+    if (peerGoneLeft !== 0) return
+    if (!roomRef.current) return
+    if (autoLeftRef.current) return
+    autoLeftRef.current = true
+    const seconds = roomRef.current.grace ?? 30
+    setNotice(`对方 ${seconds} 秒没有回来，通话已结束`)
+    void leaveRoom()
+  }, [peerGoneLeft, leaveRoom])
 
   // 房间没了：清屏（原因提示由 onRoomClosed 负责）。
   const prevRoomIdRef = useRef('')
@@ -878,7 +923,8 @@ export default function App(): React.JSX.Element {
       ? '正在重连 relay…'
       : 'relay 已断开'
     : room?.phase === 'half'
-      ? `对方掉线，正在等它回来（${room.grace ?? 30} 秒内）`
+      ? `对方掉线，正在等他回来 · 还剩 ${peerGoneLeft ?? room.grace ?? 30} 秒`
+
       : !room && !status.agentOnline
         ? '本机宿主不在线'
         : ''

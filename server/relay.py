@@ -107,6 +107,8 @@ VIEWER_QUEUE_BYTES = 8 * 1024 * 1024
 # 房间一方断线后的宽限期：断网重连能续上，超过就关房并销毁终端。
 # 不做宽限的话，Wi-Fi 抖一下就把 vim 里没保存的东西一起带走。
 ROOM_GRACE_SECONDS = 30.0
+# 房间巡检间隔：只有它能把"没人认领的房间"清掉
+ROOM_SWEEP_SECONDS = 5.0
 # 邀请的有效期：过期的邀请不该还能被同意 —— 那等于可以替十分钟前的自己决定。
 # 通话密码：默认值故意写死在两边（客户端缺省、服务端只用来算"是不是还在用默认密码"）。
 # 服务端只存 PBKDF2 哈希，不存明文、不落盘。轮数取 120k：一次握手几毫秒，暴力试也没那么便宜。
@@ -663,7 +665,14 @@ class Relay:
         client = self.clients.get(client_id)
         if client is None or not client.room:
             return None
-        return self.rooms.get(client.room)
+        room = self.rooms.get(client.room)
+        if room is None:
+            # 指针指向一间已经不存在的房间（relay 重启、房间被清掉、指针没来得及回收）。
+            # 留着它这个人会被永久判成「通话中」：别人点他被告知「对方正在私密会话中」，
+            # 他自己也建不了新房 —— 而在线列表上他又显示空闲，最难查的一类不一致。
+            LOG.info("清理失效的房间指针：%s -> %s", client_id[:8], client.room)
+            client.room = ""
+        return room
 
     async def _send_to_client(self, client_id: str, payload: Dict[str, Any]) -> None:
         client = self.clients.get(client_id)
@@ -790,6 +799,49 @@ class Relay:
                 self._room_timers.pop(room_id, None)
 
         self._room_timers[room_id] = asyncio.create_task(_expire())
+
+    async def _room_sweep_once(self) -> None:
+        """房间活性巡检：房间全靠两条活连接撑着。
+
+        指针丢了、连接半死、relay 重启把房间从内存里丢了而客户端还指着它 ——
+        任何一种都会留下"幽灵房间"：房间里没人，别人点进来却被告知"对方在通话中"。
+        这里按"真正还挂着这间房的在线客户端数"兜底。
+        """
+        for room in list(self.rooms.values()):
+            live = [
+                cid
+                for cid in room.members
+                if (c := self.clients.get(cid)) is not None and c.online and c.room == room.id
+            ]
+            if len(live) >= 2:
+                continue
+            if len(live) == 1:
+                # 一端在、一端不在：进入宽限，让在的人看到倒计时。
+                if room.id in self._room_timers:
+                    continue
+                room.state = "half"
+                await self._send_to_client(
+                    live[0],
+                    {"type": "ROOM_PEER_GONE", "room": room.id, "grace": ROOM_GRACE_SECONDS},
+                )
+                self._schedule_room_grace(room.id)
+                await self.broadcast_clients()
+                continue
+            # 一个人都没有：房间已经没有意义，宽限一次后关掉（重启恢复的房间走这里）。
+            if room.id in self._room_timers:
+                continue
+            room.state = "half"
+            self._schedule_room_grace(room.id)
+
+    async def _room_sweep(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(ROOM_SWEEP_SECONDS)
+                await self._room_sweep_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # 巡检自己不能把 relay 带崩
+                LOG.warning("房间巡检失败：%s", exc)
 
     async def _resume_room(self, client: Client) -> None:
         """重连回一个还活着的房间：取消宽限计时，通知对方"他回来了"。
@@ -1010,7 +1062,9 @@ class Relay:
                 if node
                 else set()
             )
-            room = self.rooms.get(client.room) if client.room else None
+            # 走 _client_room 而不是 self.rooms.get：指针失效时这里要能就地清掉，
+            # 否则卡片显示空闲、实际却谁也进不来。
+            room = self._client_room(client.id)
             out.append(
                 {
                     "client": client.id,
@@ -1891,6 +1945,7 @@ async def main() -> None:
         process_request=relay.process_request,
     ):
         LOG.info("relay 监听 ws://%s:%d", host, port)
+        sweep = asyncio.get_running_loop().create_task(relay._room_sweep())
         stop = asyncio.get_running_loop().create_future()
 
         def _graceful() -> None:
@@ -1904,6 +1959,7 @@ async def main() -> None:
                 pass
 
         await stop
+        sweep.cancel()
         LOG.info("收到退出信号，正在关闭")
 
 

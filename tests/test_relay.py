@@ -627,6 +627,57 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         # 回来的这一端也要收到 ROOM_OPEN，否则它的界面会停在列表上
         self.assertTrue(again.last("ROOM_OPEN")["resumed"])
 
+    async def test_stale_room_pointer_does_not_block_join(self) -> None:
+        """指针指向一间已经不在的房间：不能被判成「对方在通话中」。
+
+        这是真机上遇到过的：relay 重启把房间从内存里丢了，客户端那边的 room 指针
+        还留着旧房间 id。结果卡片显示空闲，点进去却永远回「对方正在私密会话中」。
+        """
+        await self.agent("n1")
+        c1 = await self.client("c1", host="n1")
+        c2 = await self.client("c2", host="n1")
+        self.relay.clients["c2"].room = "r9999"  # 幽灵指针
+
+        busy = {row["client"]: row["busy"] for row in self.relay.clients_summary()}
+        self.assertFalse(busy["c2"], "房间不存在就不该显示通话中")
+
+        await self.feed(c1, {"type": "ROOM_JOIN", "to": "c2", "password": "admin123"})
+        self.assertIsNotNone(c1.last("ROOM_OPEN"), "失效指针不该挡住新建房")
+        self.assertEqual(self.relay.clients["c2"].room, self.relay.clients["c1"].room)
+
+    async def test_room_sweep_closes_orphan_room(self) -> None:
+        """两个人都不在了、但房间还挂在内存里：巡检要把它收掉，宽限后再关。"""
+        relay.ROOM_GRACE_SECONDS = 0.05
+        try:
+            a = await self.client("c1", host="n1")
+            b = await self.client("c2", host="n1")
+            await self.open_room(a, "c1", b, "c2")
+            room_id = self.relay.clients["c1"].room
+            # 模拟"连接没了但清理没跑到"：把 client 对象直接拿掉，房间留着。
+            self.relay.clients.pop("c1", None)
+            self.relay.clients.pop("c2", None)
+
+            await self.relay._room_sweep_once()
+            self.assertEqual(self.relay.rooms[room_id].state, "half", "没人认领先转宽限")
+            await asyncio.sleep(0.12)
+            self.assertNotIn(room_id, self.relay.rooms, "宽限过了就关房，不留幽灵")
+        finally:
+            relay.ROOM_GRACE_SECONDS = 30.0
+
+    async def test_room_sweep_flags_half_when_one_side_missing(self) -> None:
+        """一端还在、另一端只剩指针：巡检补一条 ROOM_PEER_GONE，在的人能看到倒计时。"""
+        a = await self.client("c1", host="n1")
+        b = await self.client("c2", host="n1")
+        await self.open_room(a, "c1", b, "c2")
+        room = self.relay.rooms[self.relay.clients["c1"].room]
+        self.relay.clients.pop("c2", None)  # 对端没了但房间还开着
+
+        await self.relay._room_sweep_once()
+        self.assertEqual(room.state, "half")
+        gone = a.last("ROOM_PEER_GONE")
+        self.assertIsNotNone(gone)
+        self.assertEqual(gone["grace"], relay.ROOM_GRACE_SECONDS)
+
     async def test_room_grace_timeout_tears_down(self) -> None:
         """宽限期过了还没回来：房间关闭，另一方回列表。"""
         relay.ROOM_GRACE_SECONDS = 0.05
