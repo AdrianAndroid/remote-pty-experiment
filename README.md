@@ -8,6 +8,18 @@
 >
 > 现成安装包：macOS（`.app`，自签未公证）、Ubuntu（`.deb`）。没有独立的"被控端包"。
 
+## 下载
+
+最新一版在 [Releases · v0.1.0](https://github.com/AdrianAndroid/remote-pty-experiment/releases/tag/v0.1.0)：
+
+| 平台 | 文件 |
+| --- | --- |
+| macOS Intel | `rpty-0.1.0-mac-x64.zip` |
+| macOS Apple Silicon | `rpty-0.1.0-mac-arm64.zip` |
+| Ubuntu / Debian amd64 | `rpty-desktop_0.1.0_amd64.deb` |
+
+macOS 首次打开被 Gatekeeper 拦：右键 →「打开」，或 `xattr -dr com.apple.quarantine /Applications/rpty.app`。
+
 ---
 
 ## 为什么做这个

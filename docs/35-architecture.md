@@ -57,6 +57,15 @@ python3 -c "import re;s=open('apps/desktop/src/shared/ipc.ts').read()\
 
 ---
 
+### 0.2 发布快照
+
+- 最近一次发布：**v0.1.0**，tag `v0.1.0` 打在 `4fc666a`（代码内容等同 `c3571ff`，之后只动了文档）。
+- 三个产物：`rpty-0.1.0-mac-x64.zip`、`rpty-0.1.0-mac-arm64.zip`、`rpty-desktop_0.1.0_amd64.deb`，
+  都在 GitHub Releases 上，正文里有各自 sha256。
+- mac 两份在本机 Intel Mac mini 上打（arm64 是 `electron-builder --arm64` 交叉重编 `node-pty`，`lipo -archs` 验过是 arm64）；
+  deb 在干净的 Ubuntu 22.04 云 VM 上从 `main` 克隆后打，`dpkg-deb -x` 解出来的 `app.asar` 里能查到当前版本才特有的字符串。
+- 这台 Ubuntu 台式机（192.168.2.2）在打包中途掉线（host down），所以 deb 没走它；下次它回来要用同一份代码重装覆盖，见 `openspec/changes/README.md`。
+
 ## 1. 总体是怎么设计的
 
 ### 1.1 一个安装包，两种角色
