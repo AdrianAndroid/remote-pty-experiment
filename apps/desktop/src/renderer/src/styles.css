@@ -688,6 +688,17 @@ code {
   opacity: 1;
 }
 
+/* 房间里的共享标注：同一条终端，谁那边在跑，谁就标「自己共享」 */
+.tab__badge--mine {
+  border-color: var(--accent-dim);
+  color: var(--accent);
+}
+
+.tab__badge--peer {
+  border-color: #343a48;
+  color: var(--text-faint);
+}
+
 /* ---------------------------------------------------------------- 宿主标识 */
 
 .sidebar__role {

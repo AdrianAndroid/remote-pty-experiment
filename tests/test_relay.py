@@ -325,50 +325,50 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.relay.sessions["r1"].index, 1, "房间自己的编号从 1 开始")
         self.assertEqual(self.relay.sessions["r2"].index, 2)
 
-    async def test_private_create_in_room_stays_private(self) -> None:
-        """房间里选「我的这台机器」开终端：只我看得见，对面一行都拿不到。"""
+    async def test_room_sessions_are_shared_by_both_sides(self) -> None:
+        """房间里开的终端一律双方共享：两端列表与顺序完全一致，private 字段被忽略。"""
         agent = await self.agent("n1")
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
         await self.open_room(a, "c1", b, "c2")
 
-        # 共享终端：进房间
-        await self.create(a, sid="shared", token="ts")
-        self.assertEqual(self.relay.sessions["shared"].room, self.relay.clients["c1"].room)
-
-        # 本机私有终端：带 private 标记，不进房间、只挂创建者
+        await self.create(a, sid="r1", token="t1")
+        # 老客户端还会带 private：新语义下一律忽略，仍然进房间。
         await self.feed(
             a,
             {
                 "type": "SESSION_CREATE",
-                "session_id": "mine",
-                "data_token": "tm",
+                "session_id": "r2",
+                "data_token": "t2",
                 "cols": 100,
                 "rows": 30,
                 "target": "n1",
                 "private": True,
             },
         )
-        session = self.relay.sessions["mine"]
-        self.assertEqual(session.room, "", "选了本机就不该塞进房间")
-        self.assertEqual(session.owner, "c1")
 
-        # 宿主把两个会话都报上来，名单按可见域分发给两个人
+        room_id = self.relay.clients["c1"].room
+        for sid in ("r1", "r2"):
+            session = self.relay.sessions[sid]
+            self.assertEqual(session.room, room_id, f"{sid} 应该进房间，不再有私有终端")
+            self.assertEqual(session.owner, "", "房间会话不挂个人归属")
+            self.assertIn(sid, self.relay.rooms[room_id].sessions)
+
         await self.feed(
             agent,
             {
                 "type": "SESSION_LIST",
                 "sessions": [
-                    {"session_id": "shared", "data_token": "ts", "cols": 80, "rows": 24},
-                    {"session_id": "mine", "data_token": "tm", "cols": 80, "rows": 24},
+                    {"session_id": "r1", "data_token": "t1", "cols": 80, "rows": 24},
+                    {"session_id": "r2", "data_token": "t2", "cols": 80, "rows": 24},
                 ],
             },
         )
-        rows_b = [r["session_id"] for r in b.last("SESSION_LIST")["sessions"]]
         rows_a = [r["session_id"] for r in a.last("SESSION_LIST")["sessions"]]
-        self.assertIn("shared", rows_b, "房间里的共享终端两边都该看到")
-        self.assertNotIn("mine", rows_b, "对面不该看到我本机开的私有终端")
-        self.assertIn("mine", rows_a, "我自己要能看到")
+        rows_b = [r["session_id"] for r in b.last("SESSION_LIST")["sessions"]]
+        self.assertEqual(rows_a, ["r1", "r2"], "我这侧的列表")
+        self.assertEqual(rows_b, ["r1", "r2"], "对面必须拿到同一份列表、同一个顺序")
+        self.assertEqual(self.relay.sessions["r2"].index, 2, "房间编号连续")
 
     async def test_room_open_does_not_pull_private_sessions(self) -> None:
         """点进对方机器只看到那台机器：建房不搬私有终端，对面一行都不该冒出来。"""

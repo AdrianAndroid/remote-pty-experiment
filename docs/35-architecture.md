@@ -140,7 +140,7 @@ Client ──host──▶ Node ──1:N──▶ Session ──1:1──▶ Ch
 renderer  createSession()  乐观插一个 connecting 标签（index=本地最大+1 先占位）
    │ IPC session:create{leafId,cols,rows,target}
 RelayClient.create()  选 node：房间→对方宿主优先；否则本机 hostNode
-   ├ 发 SESSION_CREATE{session_id,data_token,target,private}
+   ├ 发 SESSION_CREATE{session_id,data_token,target}
    └ 立刻打开 /d/<token>?role=ctl（viewer 先到也无所谓）
 relay   resolve_node → 定可见域 → next_index(scope) → 落盘 → 原样转发给 agent
 agent   onCreate：session_id 幂等（重连不新建）→ node-pty spawn → 开 /d?role=agent
@@ -156,7 +156,7 @@ main    onData → 按 64KB 合并 → IPC session:data → xterm.write
 ```
 A 点 B 的卡片 → 输密码 → ROOM_JOIN{to:B,password}
 relay 四项校验：A 不在房间 / B 在线且不在房间 / B 有 pw_hash / PBKDF2(id,B) 匹配
-      _open_room：r0007，双方 client.room=r0007，房间从空开始（不搬任何私有终端）
+      _open_room：r0007，双方 client.room=r0007，房间从空开始（不搬任何已有终端）
       定向 ROOM_OPEN{peer} 给两人，各自 _push_session_lists
 client enterRoom()：activeNode=null、清空本地会话表、resyncSessions
 ```
@@ -190,6 +190,9 @@ client enterRoom()：activeNode=null、清空本地会话表、resyncSessions
 | 空 | 非空但宿主对不上（脏归属） | 降级为"无主" | 该机器的宿主客户端 |
 | 空 | 空（无主） | `client.host == session.node` | 该机器的宿主客户端 |
 
+**房间内没有"私有域"**：房间里开的每一条都 `room=<rid>`、`owner=""`，两端拿到的集合与顺序完全一致；
+区分只发生在渲染层——按 `session.node` 是不是自己这台机器的宿主，标「自己共享」或「对方共享」。
+
 两个细节值得记住：
 
 1. `_client_hosts` / `_claimant_hosts` 是这条判据的**机器维度**。三处都要机器对得上：可见性、行过滤、认领。
@@ -220,7 +223,7 @@ client enterRoom()：activeNode=null、清空本地会话表、resyncSessions
 ```python
 scope_key(room, owner):
     room  → "room:r0007"      # 一间房一套 1..N
-    owner → "owner:<uuid>"    # 一个私有桌面一套 1..N
+    owner → "owner:<uuid>"    # 房间外的个人桌面一套 1..N
     else  → ""                # 老协议，退回全局自增
 ```
 
@@ -244,7 +247,7 @@ scope_key(room, owner):
 
 | # | 症状 | 根因 | 修法 |
 | --- | --- | --- | --- |
-| 1 | 进房间后冒出对方私有终端 | `_open_room` 里"顺手把双方私有终端搬进房间" | 删掉借用循环，房间从空开始 |
+| 1 | 进房间后冒出对方桌面里的终端 | `_open_room` 里"顺手把双方的终端搬进房间" | 删掉借用循环，房间从空开始 |
 | 2 | 新建终端开成了本机 shell | `create()` 优先自己的宿主 | 房间内优先对方宿主 + `TargetPicker` 必选 |
 | 3 | 只比 client id 就能看见 | `_session_visible` 少了机器维度 | 加 `_client_hosts` / `_claimant_hosts`，认领也要求匹配 |
 
@@ -270,7 +273,10 @@ scope_key(room, owner):
 
 - 所以"谁敲都进同一个 shell"，画面天然一致；不需要 diff、不需要操作变换。
 - 反过来，两个终端**不是**同一个 PTY（各自 session_id），只是编号可能连号。
-- 房间里"共享"= 同一个 PTY 的两个观看者；"本机 N"= 只有自己的 viewer 能看到的一条独立 PTY。
+- 房间里的一切都是共享的：**谁开的都一样进房间**，两端列表的元素和顺序完全一致。
+  "开在谁的机器上"只决定 PTY 跑在哪台机器、以及标签标「自己共享」还是「对方共享」——
+  同一条终端，PTY 所在那侧标「自己共享」，另一侧标「对方共享」。这是两端唯一的差别。
+- 房间外（个人桌面）没有"共享"这回事：那些终端只有自己看得见，进房间时也不会被搬进来。
 
 ### 3.2 快照 + 增量的顺序协议
 
@@ -313,14 +319,17 @@ relay deliver_snapshot  先发快照 → ready=True → 按序放行 queue
 | 事件 | 谁发起 | 结果 | 标签 |
 | --- | --- | --- | --- |
 | `SESSION_CLOSE` | **创建者**点 × | relay 摘缓存 → 通知 agent 杀 PTY → `SESSION_CLOSED` 广播 | 所有观看者一起消失 |
-| 本端 detach | 镜像者点 × | 只关自己的 data 通道，PTY 不动，记进 `detached` 防重挂 | 只有本端消失 |
+| 本端 detach | 遗留路径（UI 已无入口） | 只关自己的 data 通道，PTY 不动，记进 `detached` 防重挂 | 只有本端消失 |
 | `SESSION_EXIT` | shell 自己 exit | agent 上报，relay 转发 | 收 `onExit` 后消失 |
 | 节点离线 | 网络 | 所有该节点会话 `disconnected`（灰），30s 后仍不在 → 摘标签 | 先灰后删 |
 | 房间关闭 | 离开/超时 | 房间内新建的 PTY 全部销毁；借来的（历史遗留路径）不杀 | 整批消失 |
 
 `dropSession` 是"真删除"的唯一入口：清 sessions/bySessionId/缓冲/owned 记录，再 `onRemoved`。渲染层的"灰标签"只是 state，不删。
 
-**一个容易误解的地方**：房间里别人开的终端，你点 × 只是 `detach`（撤掉自己这块画面、关掉 data 通道），PTY 还在对方机器上跑；而且 `detached` 集合在每次 ctl 重连时会被清空，网络抖一下它就会自己回来。也就是说——**共享终端只有创建者能关，其他人只能不看**。这是有意的（避免"访客一按就把主人的工作删了"），但 UI 上那个 × 看起来像"关掉终端"。
+**房间里只有创建者能关**：别人的共享终端在本侧不显示 ×（`closeSession` 里也有一道判断，快捷键走不到）。
+理由很直接——两端列表必须一致，任何一侧能"单方面撤掉"都会让列表对不上。
+`RelayClient.close()` 里对非 owned 会话仍保留 `detach` 分支（只撤画面、不杀 PTY），
+但现在 UI 不再提供这个入口；`detached` 会在 ctl 重连时清空，属于遗留路径。
 
 ### 3.6 背压：五处队列，各有各的丢法
 
@@ -341,7 +350,7 @@ connecting ──SESSION_CREATED──▶ active ──ctl/data 断──▶ dis
      └──create 失败──▶ 移除        └──node 30s 不回来──▶ 移除
 ```
 
-标签的 `title` 由 `tabTitle(index, isPrivate)` 决定（`终端 N` / `本机 N`），用户改名后 `renamed=true`，此后 relay 的编号不再覆盖它。
+标签的 `title` 统一是 `终端 N`（`tabTitle(index)`），房间里再叠一个「自己共享 / 对方共享」的角标（按 `session.node === 我的宿主 node` 算）。用户改名后 `renamed=true`，此后 relay 的编号不再覆盖它。
 
 ---
 
@@ -353,7 +362,7 @@ connecting ──SESSION_CREATED──▶ active ──ctl/data 断──▶ dis
 
 `readOnly` 只在 `RelayClient.write/resize` 里 early-return，是**本机礼貌**。数据面上 `role=ctl` 只要可见就能写，relay 不看任何"这个 viewer 能不能写"。
 
-后果：房间里"共享"= 同权，对方可以随时在你的 shell 里敲 `rm -rf`；一个改过的客户端（或 DevTools 里 `window.rpty`）可以绕过只读。私有终端不受影响（只有自己可见），但"我开了共享给你看"和"我授权你操作"被合并成了一件事。
+后果：房间里"共享"= 同权，对方可以随时在你的 shell 里敲 `rm -rf`；一个改过的客户端（或 DevTools 里 `window.rpty`）可以绕过只读。房间外的个人终端不受影响（只有自己可见），但"我开了共享给你看"和"我授权你操作"在房间里被合并成了一件事。
 
 改法：`Session` 上加 `writable_by` 策略（`owner` / `room-all` / `room-readonly`），`handle_data` 在 viewer 侧对**入站字节**做一次校验；`SESSION_CREATE` 带 `mode`，UI 上"共享"与"可写共享"分开。
 
@@ -393,7 +402,7 @@ connecting ──SESSION_CREATED──▶ active ──ctl/data 断──▶ dis
 
 `ROOM_LEAVE` → `_close_room` → 房间里新建的 PTY 全部 `SESSION_CLOSE`。误点一下，vim 里没保存的东西就没了。30s 宽限只对"断线"生效，对"主动离开"不生效。
 
-改法：主动离开时把房间内终端**转成离开者的私有终端**（`room=""`、`owner=leaver`，编号落到 `owner:` 域继续用），而不是销毁；或者给一个 10s 的"撤销"。
+改法：主动离开时把房间内终端**转成离开者的桌面终端**（`room=""`、`owner=leaver`，编号落到 `owner:` 域继续用），而不是销毁；或者给一个 10s 的"撤销"。
 
 ### P1-7 创建者走了，剩下的人改不了尺寸
 
@@ -424,7 +433,7 @@ connecting ──SESSION_CREATED──▶ active ──ctl/data 断──▶ dis
 
 `localStorage['rpty.tabs.v2']` 的结构本来是 `Record<device, {items,active}>`，但 `persistTabs` 只写 `store['mine']`，`applySnapshot` 也只读 `store['mine']`。于是：先去 A 机器、再去 B 机器，A 的历史标题（和用户改的名字）被 B 覆盖。
 
-改法：key 用 `node:<nodeId>`（私有桌面按机器分），房间不落盘（现在就是对的）。
+改法：key 用 `node:<nodeId>`（个人桌面按机器分），房间不落盘（现在就是对的）。
 
 ### P1-11 改动用户名的寿命 = 一个 PTY 的寿命
 
@@ -440,7 +449,7 @@ connecting ──SESSION_CREATED──▶ active ──ctl/data 断──▶ dis
 
 ### P1-13 编号会一直往上走，不会回收
 
-`scope_seq` 只增不减，且 `next_index` 把落盘值也算进 `known`。结果是：反复开关终端后，你会看到「本机 37」这种号，而不是回到 1。设计上这是"编号不复用"的必然（复用会让旧记录指向新终端），但用户会觉得号在乱跳。
+`scope_seq` 只增不减，且 `next_index` 把落盘值也算进 `known`。结果是：反复开关终端后，你会看到「终端 37」这种号，而不是回到 1。设计上这是"编号不复用"的必然（复用会让旧记录指向新终端），但用户会觉得号在乱跳。
 
 如果在意观感，可以按 `(scope, 存活数)` 做"最小可用号"分配——代价是要维护"已释放号"集合，且重启后容易撞号。**建议保持现状，只在 UI 上不要强调编号是"第几个"。**
 
@@ -452,15 +461,15 @@ connecting ──SESSION_CREATED──▶ active ──ctl/data 断──▶ dis
 
 ### P2-15 `Room.borrowed` 已成死路径
 
-"借用私有终端进房间"的逻辑已经删了，但 `borrowed` 字段、`_close_room` 里的归还分支、`_load_state` 的读取都还在，还有测试在跑这条路径。读代码的人会以为"进房会搬终端"，正好是上一轮踩过的坑。
+"借用（把桌面上的终端搬进房间）"的逻辑已经删了，但 `borrowed` 字段、`_close_room` 里的归还分支、`_load_state` 的读取都还在，还有测试在跑这条路径。读代码的人会以为"进房会搬终端"，正好是上一轮踩过的坑。
 
 建议：要么删干净（连同测试），要么在字段上写清"历史兼容，新流程不再写入"。
 
 ### P2-16 协议没有版本协商
 
-`HELLO` 里硬编码 `"version": "1.4.0"`，而 app 是 `0.1.0`；客户端不读、不校验。字段全靠约定（`private` 是后加的，老 relay 会忽略它 → 静默变成共享）。
+`HELLO` 里硬编码 `"version": "1.4.0"`，而 app 是 `0.1.0`；客户端不读、不校验。字段全靠约定（比如 `platform`、`target` 都是后加的，老 relay 直接忽略）。
 
-改法：`HELLO` 带 `caps:["private","platform",...]`，客户端按能力降级并在 UI 上提示"服务端版本不支持本机终端私有"。
+改法：`HELLO` 带 `caps:["platform","room-all-shared",...]`，客户端按能力降级并在 UI 上提示"服务端版本过旧"。
 
 ### P2-17 三份"真值"，靠隐式约定对齐
 
@@ -497,7 +506,7 @@ relay 挂了 = 所有连接断、所有房间关（30s 后 PTY 销毁）。当�
 | 密码 = 进门，不是分级授权 | 一对客户端一个密码 | 没有"只读访客"这种角色 |
 | 标签不是事实 | 列表才是；关终端留灰标签 | 用户可能对着灰标签敲字 |
 | 编号不复用 | `scope_seq` 只增 | 号码会变大（§4.13） |
-| 私有终端不进房间 | `_open_room` 从空开始 | 进房看不到自己原来开的东西（有意为之） |
+| 已有终端不进房间 | `_open_room` 从空开始 | 进房看不到自己在桌面上开过的东西（有意为之） |
 | 无"对方同意" | 密码对了直接建房 | 对方可能正在开会，房间突然出现 |
 
 ---
@@ -548,10 +557,10 @@ openspec/changes/                         每个功能的变更单（先立 chan
 | 会话 / session | 一个 PTY，`session_id` 全局唯一，`data_token` 是它的数据通道地址 |
 | 观看者 / viewer | 一条 `/d?role=ctl` 连接 |
 | 房间 / room | 一次一对一通话，`r0007`；成员两人，房间外不可见 |
-| 私有域 | `session.room == ""`，可见性由 `owner` + 机器决定 |
+| 个人桌面 | `session.room == ""`，可见性由 `owner` + 机器决定（房间外） |
 | 认领 / claim | 无主会话归给"这台机器的宿主客户端"，需要机器匹配 |
 | 编号域 / scope | `room:<id>` 或 `owner:<id>`，各数各的 1..N |
-| 本机 N / 终端 N | 私有终端 / 房间共享终端在 UI 上的标题 |
+| 自己共享 / 对方共享 | 房间里的角标：PTY 跑在你这台机器 / 跑在对方那台机器 |
 
 ### 6.3 本地验证命令
 

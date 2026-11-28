@@ -1413,12 +1413,12 @@ class Relay:
             # 补发一遍 SESSION_CREATE，重新发号会让同一个终端在两台机器上
             # 显示成两个不同的编号。
             session = self._ensure_session(sid) if sid else None
-            # 「我的这台机器」：在房间里也能开一条只自己看的终端。
-            # 控制端在选机器弹窗里明确点了本机，就不该顺手塞进房间给对面看 ——
-            # 之前只看 client.room，所以本机开出来的也成了房间会话，对面标「共享」。
-            is_private = bool(msg.get("private"))
-            scope_room = "" if is_private else (client.room or "")
-            # 编号落在哪个可见域：房间里算房间的，私有（含房间里开的私有）算创建者的。
+            # 房间里没有"私有终端"这回事：房间里开的每一条都双方可见、
+            # 共用 `room:<id>` 一套编号，两端列表与顺序才会完全一致。
+            # 「开在谁的机器上」只影响 PTY 跑在哪 + 标签怎么标（自己共享 / 对方共享）。
+            # 老客户端可能还带 private 字段，这里一律忽略。
+            scope_room = client.room or ""
+            # 编号落在哪个可见域：房间里算房间的，房间外算创建者的。
             scope = self.scope_key(scope_room, "" if scope_room else (client.id or ""))
             if session is not None and session.index:
                 msg["index"] = session.index
@@ -1433,17 +1433,14 @@ class Relay:
                 # 两个可见域：房间里的终端双方平等可见，其余挂在创建者名下（私有域）。
                 # 以前这里是"我在别人桌面里开，就归对方"，那是单向配对时代的产物：
                 # 归属权是关系，不是所有权，房间模型下由 ROOM 字段表达。
-                if is_private:
-                    session.room = ""
-                    if client.id:
-                        session.owner = client.id
-                elif client.room:
+                if client.room:
                     session.room = client.room
                     session.owner = ""
                     room = self.rooms.get(client.room)
                     if room is not None:
                         room.sessions.add(sid)
                 elif client.id and not session.owner:
+                    session.room = ""
                     session.owner = client.id
             self.stats["sessions_opened"] += 1
             # 新建的会话带上了归属与编号，立刻落盘。

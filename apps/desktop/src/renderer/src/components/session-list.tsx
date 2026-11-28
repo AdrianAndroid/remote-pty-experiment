@@ -14,8 +14,6 @@ export interface SessionMeta {
   state: SessionState
   /** true = 本窗口建的终端；false = 别的窗口建的，这里只是镜像 */
   owned: boolean
-  /** 房间里开在「我这台机器」的私有终端：对面看不到，标签写「本机 N」 */
-  private?: boolean
   /** 这个终端属于哪个客户端（谁的桌面）。界面按它分桌面，各看各的 */
   owner?: string
   /** PTY 语言尺寸，镜像端据此锁死 xterm，避免换行错位 */
@@ -54,6 +52,8 @@ interface SessionListProps {
   onDisconnect: () => void
   /** 这一屏是一对一房间：文案要说「通话」，不要说「宿主机」 */
   room?: boolean
+  /** 我的宿主 node：用来判断房间里这条终端是谁那边在跑（自己共享 / 对方共享） */
+  ownNode?: string
   /** 返回在线客户端列表（只撤画面，对方宿主上的 PTY 不动） */
   onBack?: () => void
   backLabel?: string
@@ -83,6 +83,7 @@ export function SessionList({
   onToggleReadOnly,
   onDisconnect,
   room = false,
+  ownNode,
   onBack,
   backLabel = '客户端'
 }: SessionListProps): React.JSX.Element {
@@ -169,9 +170,15 @@ export function SessionList({
                 const next = window.prompt('重命名标签', session.title)
                 if (next && next.trim()) onRename(session.id, next.trim())
               }}
-              title={`${session.title} · ${session.owned ? '本窗口创建' : '镜像自另一个窗口'} · ${
-                STATE_LABEL[session.state]
-              }${index < 9 ? ` · ⌘${index + 1}` : ''}`}
+              title={`${session.title} · ${
+                room
+                  ? session.node && ownNode && session.node === ownNode
+                    ? '自己共享（PTY 跑在你这台机器上）'
+                    : '对方共享（PTY 跑在对方那台机器上）'
+                  : session.owned
+                    ? '本窗口创建'
+                    : '镜像自另一个窗口'
+              } · ${STATE_LABEL[session.state]}${index < 9 ? ` · ⌘${index + 1}` : ''}`}
             >
               <span className={`led led--${session.state}`} />
               {!collapsed && (
@@ -179,15 +186,23 @@ export function SessionList({
                   {session.title}
                 </span>
               )}
-              {!collapsed && !session.owned && (
+              {!collapsed && room && (
                 <span
-                  className="tab__badge"
-                  title="这个终端是另一个窗口创建的，你在镜像查看同一个 shell"
+                  className={
+                    session.node && ownNode && session.node === ownNode
+                      ? 'tab__badge tab__badge--mine'
+                      : 'tab__badge tab__badge--peer'
+                  }
+                  title={
+                    session.node && ownNode && session.node === ownNode
+                      ? '这条终端跑在你这台机器上，对面看到的是同一块画面'
+                      : '这条终端跑在对方那台机器上，你看到的是同一块画面'
+                  }
                 >
-                  共享
+                  {session.node && ownNode && session.node === ownNode ? '自己共享' : '对方共享'}
                 </span>
               )}
-              {!collapsed && (
+              {!collapsed && (!room || session.owned) && (
                 <span
                   className="tab__close"
                   role="button"

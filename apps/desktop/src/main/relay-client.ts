@@ -117,8 +117,6 @@ interface RemoteSession {
   pending: Buffer[]
   /** true = 这个 PTY 是本端建的（能改尺寸、能重连时补 SESSION_CREATE）；false = 镜像别人的。 */
   owned: boolean
-  /** 房间里开在「我这台机器」的私有终端：只本端看得见，标签标「本机 N」。 */
-  private: boolean
   /** 这个 PTY 跑在哪个节点上 */
   node: string
   /** 这个 PTY 属于哪个客户端（谁的桌面）：界面按它分桌面，各看各的 */
@@ -142,8 +140,7 @@ export interface RelayHandlers {
     owned: boolean,
     index: number,
     node: string,
-    owner: string,
-    isPrivate: boolean
+    owner: string
   ): void
   onError(code: string, message: string): void
   /** 会话归属变了（relay 告诉了我们谁是主人，或者别的窗口关了它）。 */
@@ -1248,8 +1245,6 @@ export class RelayClient {
       dataTimer: null,
       pending: [],
       owned: this.isMine(sessionId, ownerId),
-      // 房间里 owner 指向我自己的行 = 我开的私有终端（房间会话的 owner 是空）。
-      private: !!this.room && !!ownerId && ownerId === this.clientId,
       owner: ownerId || this.clientId,
       node,
       index,
@@ -1267,8 +1262,7 @@ export class RelayClient {
       session.owned,
       index,
       node,
-      session.owner,
-      session.private
+      session.owner
     )
     this.openData(session)
   }
@@ -1281,12 +1275,7 @@ export class RelayClient {
     rows: number,
     shell?: string,
     target?: string
-  ): Promise<{
-    ok: boolean
-    sessionId?: string
-    private?: boolean
-    error?: string
-  }> {
+  ): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
     if (this.phase !== 'online') return { ok: false, error: '尚未连接 relay' }
     if (!this.agentOnline) return { ok: false, error: '没有可用的宿主节点' }
     if (this.sessions.size >= 20) return { ok: false, error: '已达 20 个会话上限' }
@@ -1311,9 +1300,8 @@ export class RelayClient {
       return { ok: false, error: `节点 ${nodeId} 不在线` }
     }
 
-    // 在房间里开在「我这台机器」上的终端是私有的：只挂在我名下，对面一行都看不到。
-    // 房间里的终端是共享工作区，但"我自己的机器"被明确选中时，用户要的是自己的终端。
-    const isPrivate = !!this.room && !!this.hostNode && nodeId === this.hostNode
+    // 房间里没有"私有终端"：开在谁的机器上都进房间，两端列表与顺序完全一致，
+    // 只有标签标注不同（自己共享 / 对方共享）。选机器只决定 PTY 跑在哪台机器。
     const sessionId = randomUUID()
     const dataToken = randomUUID()
 
@@ -1328,9 +1316,8 @@ export class RelayClient {
       dataTimer: null,
       pending: [],
       owned: true,
-      private: isPrivate,
-      // 归属由 relay 决定：房间里的共享终端挂房间（owner 为空），私有终端挂我自己。
-      owner: this.room && !isPrivate ? '' : this.clientId,
+      // 归属由 relay 决定：房间里的终端挂房间（owner 为空），房间外挂我自己。
+      owner: this.room ? '' : this.clientId,
       node: nodeId,
       index: 0,
       createdAt: Date.now()
@@ -1348,12 +1335,11 @@ export class RelayClient {
       cols,
       rows,
       shell,
-      target: nodeId,
-      private: isPrivate
+      target: nodeId
     })
     this.openData(session)
 
-    return { ok: true, sessionId, private: isPrivate }
+    return { ok: true, sessionId }
   }
 
   /**

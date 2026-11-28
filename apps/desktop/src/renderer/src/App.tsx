@@ -192,17 +192,15 @@ export default function App(): React.JSX.Element {
           // 编号跟被控机走：两个窗口看到的是同一个「终端 N」。
           if (item.index > seqRef.current) seqRef.current = item.index
           const old = savedById.get(item.sessionId)
-          const privateTab = !!item.private
           return {
             id: item.leafId,
             sessionId: item.sessionId,
-            title: old?.title ?? tabTitle(item.index || ++seqRef.current, privateTab),
+            title: old?.title ?? tabTitle(item.index || ++seqRef.current),
             index: item.index || undefined,
             renamed: false,
             order: old?.order ?? item.index,
             state: 'active' as const,
             owned: item.owned,
-            private: privateTab,
             owner: item.owner,
             cols: item.cols,
             rows: item.rows,
@@ -261,14 +259,14 @@ export default function App(): React.JSX.Element {
 
     // 宿主上已有会话（房间里的另一台机器、或我上次留下的）：挂上去镜像同一块终端。
     const offAdopted = window.rpty.onAdopted(
-      ({ leafId, sessionId, owned, index, cols, rows, node, owner, private: isPrivate }) => {
+      ({ leafId, sessionId, owned, index, cols, rows, node, owner }) => {
         setSessions((prev) => {
           if (prev.some((item) => item.id === leafId)) return prev
           if (index > seqRef.current) seqRef.current = index
           const saved = roomRef.current
             ? undefined
             : readTabStore()[MINE_KEY]?.items.find((item) => item.sessionId === sessionId)
-          const title = saved?.title ?? tabTitle(index || ++seqRef.current, !!isPrivate)
+          const title = saved?.title ?? tabTitle(index || ++seqRef.current)
           const order = saved?.order ?? index
           const wantActive = pendingActiveRef.current === sessionId
           if (wantActive) pendingActiveRef.current = null
@@ -284,7 +282,6 @@ export default function App(): React.JSX.Element {
               order,
               state: 'active' as const,
               owned,
-              private: !!isPrivate,
               owner,
               cols,
               rows,
@@ -322,7 +319,7 @@ export default function App(): React.JSX.Element {
       setSessions((prev) =>
         prev.map((item) => {
           if (item.id !== leafId) return item
-          const title = item.renamed ? item.title : tabTitle(index, !!item.private)
+          const title = item.renamed ? item.title : tabTitle(index)
           return { ...item, index, title, order: item.renamed ? item.order : index }
         })
       )
@@ -468,10 +465,8 @@ export default function App(): React.JSX.Element {
     // 收到 relay 的真号后 onIndexed 会改掉 —— 两个窗口才会显示同一个「终端 N」。
     const guess =
       sessionsRef.current.reduce((max, item) => Math.max(max, item.index ?? 0), 0) + 1
-    // 在房间里选「我的这台机器」= 私有终端：只我自己看得见，标题也换成本机 N。
-    const targetHost = targetNode ?? (roomNow ? '' : (privateNodeRef.current ?? ''))
-    const isPrivateTab = !!roomNow && !!ownHostNode && targetHost === ownHostNode
-    const title = tabTitle(guess, isPrivateTab)
+    // 房间里没有私有终端：开在谁的机器上都进房间，标签只标「自己共享 / 对方共享」。
+    const title = tabTitle(guess)
     // 先乐观插标签再发请求：连点两下会立刻出现两个标签，
     // 各自走自己的 IPC，不会因为上一发还没回来就被吃掉。
     setSessions((prev) => {
@@ -483,12 +478,12 @@ export default function App(): React.JSX.Element {
           title,
           state: 'connecting',
           owned: true,
-          private: isPrivateTab,
-          owner: roomNow && !isPrivateTab ? '' : myClientIdRef.current,
+          owner: roomNow ? '' : myClientIdRef.current,
           node: targetNode ?? privateNodeRef.current ?? undefined,
           index: guess,
           renamed: false,
-          order: maxOrder + 1
+          // 房间里顺序只认 relay 的编号，两端才会一模一样。
+          order: roomNow ? guess : maxOrder + 1
         }
       ]
     })
@@ -501,18 +496,15 @@ export default function App(): React.JSX.Element {
       setError(result.error ?? '创建终端失败')
       return
     }
-    const isPrivate = !!result.private
     if (result.sessionId) {
       const sessionId = result.sessionId
-      // 私有与否以主进程为准（它才知道房间和宿主），标签跟着一起定稿。
       setSessions((prev) =>
         prev.map((item) =>
           item.id === leafId
             ? {
                 ...item,
                 sessionId,
-                private: isPrivate,
-                title: item.renamed ? item.title : tabTitle(item.index ?? 1, isPrivate)
+                title: item.renamed ? item.title : tabTitle(item.index ?? 1)
               }
             : item
         )
@@ -541,15 +533,15 @@ export default function App(): React.JSX.Element {
     if (peerNode) {
       options.push({
         node: peerNode.node,
-        title: `对方的机器 · ${peerNode.name || peerNode.node}`,
-        hint: '开在对方的机器上，房间里两个人都能看见、都能敲'
+        title: `共享对方 · ${peerNode.name || peerNode.node}`,
+        hint: 'PTY 跑在对方那台机器上，这条终端在对面标「自己共享」，我这边标「对方共享」'
       })
     }
     if (ownNode) {
       options.push({
         node: ownNode.node,
-        title: `我的这台机器 · ${ownNode.name || ownNode.node}`,
-        hint: '开在我自己这台机器上，只有我能看见，对方那边不会出现'
+        title: `共享自己 · ${ownNode.name || ownNode.node}`,
+        hint: 'PTY 跑在我这台机器上，这条终端在我这侧标「自己共享」，对面标「对方共享」'
       })
     }
     if (options.length > 1) {
@@ -565,6 +557,14 @@ export default function App(): React.JSX.Element {
   }, [createSession, ownHostNode])
 
   const closeSession = useCallback(async (leafId: string) => {
+    // 房间里的共享终端只有创建它那一端能关：否则撤掉画面，两端的列表就不一样了。
+    if (roomRef.current) {
+      const target = sessionsRef.current.find((item) => item.id === leafId)
+      if (target && !target.owned) {
+        setError('这条终端跑在对方那台机器上，只有创建它的一端能关闭')
+        return
+      }
+    }
     await window.rpty.close(leafId)
     setSessions((prev) => {
       const next = prev.filter((item) => item.id !== leafId)
@@ -583,9 +583,14 @@ export default function App(): React.JSX.Element {
     )
   }, [])
 
-  // 屏幕上的标签：房间看全部（relay 已经筛过），私有桌面只看我名下的。
+  // 屏幕上的标签：房间看全部（relay 已经筛过），且只按 relay 的编号排序 ——
+  // 两端集合一致、顺序也一致，唯一差别是「自己共享 / 对方共享」的标注。
   const visibleSessions = useMemo(() => {
-    if (room) return sessions
+    if (room) {
+      return [...sessions].sort(
+        (a, b) => (a.index ?? a.order ?? 0) - (b.index ?? b.order ?? 0)
+      )
+    }
     if (!myClientId) return sessions
     return sessions.filter((item) => !item.owner || item.owner === myClientId)
   }, [sessions, room, myClientId])
@@ -902,6 +907,7 @@ export default function App(): React.JSX.Element {
         onBack={() => void closeOrLeaveRef.current()}
         backLabel={room ? '离开通话' : '设备列表'}
         room={!!room}
+        ownNode={ownHostNode}
       />
 
       <main className="stage">
@@ -970,10 +976,11 @@ function TargetPicker({
   return (
     <div className="modal" role="dialog" aria-modal="true" onClick={onClose}>
       <div className="modal__box" onClick={(event) => event.stopPropagation()}>
-        <h2 className="modal__title">在哪台机器上开终端</h2>
+        <h2 className="modal__title">共享对方，还是共享自己</h2>
         <p className="modal__body">
-          开在对方机器上 = 房间里共享（对面也看得见、标「共享」）；
-          开在本机 = 只你自己看得见，不会出现在对方窗口里。
+          房间里没有「只我自己看得见」的终端：开在哪一边都进这次通话，
+          两端的标签列表和顺序完全一样 —— 唯一的区别是标注，
+          PTY 在哪台机器上，那台就标「自己共享」，另一侧标「对方共享」。
         </p>
         {options.map((option, index) => (
           <button
@@ -1000,8 +1007,8 @@ function TargetPicker({
  * 标签标题。房间里开在「我这台机器」的私有终端单独写成「本机 N」——
  * 否则它和房间里的「终端 1」同号，两个标签看起来一模一样，谁也说不清哪个对面能看见。
  */
-function tabTitle(index: number, isPrivate: boolean): string {
-  return `${isPrivate ? '本机' : '终端'} ${index}`
+function tabTitle(index: number): string {
+  return `终端 ${index}`
 }
 
 /** 新建终端时可选的一台机器。 */

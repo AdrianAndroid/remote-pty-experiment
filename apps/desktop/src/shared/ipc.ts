@@ -205,8 +205,6 @@ export interface SessionCreateResult {
   sessionId?: string
   pid?: number
   title?: string
-  /** 房间里开在本机的私有终端：只自己可见，标签写「本机 N」 */
-  private?: boolean
   error?: string
 }
 
@@ -235,8 +233,6 @@ export interface SessionAdoptedPayload {
   node?: string
   /** 这个会话属于哪个客户端（client id）：每个客户端各看各的桌面 */
   owner?: string
-  /** 房间里开在「我这台机器」的私有终端：只本端可见，标签显示「本机 N」 */
-  private?: boolean
 }
 
 export interface SessionIndexedPayload {
