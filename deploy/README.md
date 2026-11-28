@@ -116,6 +116,11 @@ npx electron-builder --linux deb --config.npmRebuild=false
   node-pty 是 NAPI 模块，用本地 Node headers 编出来的同一个 `.node` 在 Electron 里也能加载。
 - 装完必须修沙箱权限，否则双击图标静默退出：
   `sudo chown root:root /opt/rpty/chrome-sandbox && sudo chmod 4755 /opt/rpty/chrome-sandbox`。
+- 覆盖安装（`dpkg -i` 同版本重装）不动 `~/.config/rpty-desktop/client-id`，
+  客户端身份和已配对关系都保留；要"变成新机器"就得删掉这个目录。
+- 启动秒退先清 `~/.config/rpty-desktop/SingletonLock`（上次被强杀留下的锁）。
+- 本机 node 是系统 v12 时用 nvm 的 node：`source ~/.nvm/nvm.sh && nvm use 24`，
+  pnpm 版本由根 `package.json` 的 `packageManager` 锁死（11.24）。
 
 ### macOS（两架构 + 自己的签名脚本）
 
