@@ -72,10 +72,12 @@
 | [docs/21-docker-deploy.md](docs/21-docker-deploy.md) | **Docker 部署**：单容器双进程、三个必踩的坑 |
 | [docs/22-environment-verified.md](docs/22-environment-verified.md) | **环境实测记录**：公司机 Python / PTY / 出站 wss 全部验证通过 |
 | [docs/25-runbook.md](docs/25-runbook.md) | **运行手册**：三件的启停、升级、排障对照表 |
+| [docs/35-architecture.md](docs/35-architecture.md) | **现在的架构（读代码先看这个）**：总体设计 / 客户端隔离 / 两端同步 / 风险清单 |
 | [openspec/](openspec/) | 需求规格与变更（本项目所有功能变更必须先立 OpenSpec change） |
 
-> 阅读顺序建议：`00 → 22 → 01 → 02 → 03 → 08 → 12 → 14 → 15 → 16 → 17 → 18 → 19 → 13 → 11 → 09`。
-> `02` / `03` 中关于固定角色（agent / terminal）的部分已被 `10` 取代，其余内容仍然有效。
+> **要理解代码现状，先读 `35`**（它描述的是实现，不是草案）。
+> 想追溯「为什么这么做」再按：`00 → 22 → 01 → 02 → 03 → 08 → 12 → 14 → 15 → 16 → 17 → 18 → 19 → 13 → 11 → 09`。
+> `02` / `03` 中固定角色（agent / terminal）的部分已被 `10` 取代；`15` 的邀请式配对已被「密码即配对」取代；`34` 之后的新增内容见 `35`。
 
 ---
 
