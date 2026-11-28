@@ -328,15 +328,17 @@ export default function App(): React.JSX.Element {
       setPrivateNode(null)
       privateNodeRef.current = null
       setError(
-        reason === 'peer_timeout'
-          ? peerName
-            ? `${peerName} 掉线超过 30 秒，通话已结束`
-            : '对方掉线超过 30 秒，通话已结束'
-          : byMe
-            ? '你已离开通话'
-            : peerName
-              ? `${peerName} 离开了通话`
-              : '通话已结束'
+        reason === 'gone'
+          ? '这间通话已经结束（服务端不再认它）'
+          : reason === 'peer_timeout'
+            ? peerName
+              ? `${peerName} 掉线超过 30 秒，通话已结束`
+              : '对方掉线超过 30 秒，通话已结束'
+            : byMe
+              ? '你已离开通话'
+              : peerName
+                ? `${peerName} 离开了通话`
+                : '通话已结束'
       )
     })
 

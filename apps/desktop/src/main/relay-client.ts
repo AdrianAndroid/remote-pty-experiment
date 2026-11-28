@@ -166,6 +166,8 @@ export class RelayClient {
   private clients: ClientInfo[] = []
   /** 当前所在的一对一房间。null = S2（待配对），非空 = S3（一对一）。 */
   private room: RoomView | null = null
+  /** 重连后等 relay 补 ROOM_OPEN 的计时器：房间是服务端的状态，它不认就作废。 */
+  private roomResumeTimer: ReturnType<typeof setTimeout> | null = null
   /** 我刚发起配对的是谁：房间打开时用它判断「这局是我发起的」 */
   private joiningPeer = ''
   /** 自己的通话密码（明文，只在本地）；连上就上报给 relay 存哈希 */
@@ -390,6 +392,7 @@ export class RelayClient {
 
   /** 进入房间的观看范围：房间覆盖双方宿主，两个人都能看房间里全部终端。 */
   private enterRoom(room: RoomView): void {
+    this.clearRoomResumeCheck()
     this.activeNode = null
     this.room = room
     this.dropAllSessions()
@@ -398,7 +401,35 @@ export class RelayClient {
     this.setStatus(this.phase)
   }
 
+  /**
+   * 等服务端确认「这间房还在」。
+   *
+   * 真机踩过：relay 重启后服务端已没有房间，客户端这边 room 还留着 ——
+   * 界面停在一个已经不存在的工作区里，标签全是上一轮的会话。
+   */
+  private armRoomResumeCheck(): void {
+    this.clearRoomResumeCheck()
+    if (!this.room) return
+    const pending = this.room
+    this.roomResumeTimer = setTimeout(() => {
+      this.roomResumeTimer = null
+      if (this.room !== pending) return
+      if (this.room.phase === 'half') return
+      const peerName = this.room.peer.name
+      this.leaveRoomLocal()
+      this.handlers.onRoomClosed('gone', peerName, false)
+    }, 3000)
+  }
+
+  private clearRoomResumeCheck(): void {
+    if (this.roomResumeTimer) {
+      clearTimeout(this.roomResumeTimer)
+      this.roomResumeTimer = null
+    }
+  }
+
   private leaveRoomLocal(): void {
+    this.clearRoomResumeCheck()
     this.room = null
     this.dropAllSessions()
     this.setStatus(this.phase)
@@ -511,6 +542,7 @@ export class RelayClient {
     this.indexLeaves.clear()
     this.detached.clear()
     this.activeNode = null
+    this.clearRoomResumeCheck()
     this.room = null
     this.joiningPeer = ''
     this.lastLists.clear()
@@ -686,7 +718,9 @@ export class RelayClient {
         // 每次握手都重报：relay 重启后只存内存，不重报就没人能连进来。
         this.syncPassword()
         // 重连后如果还在房间里，relay 会补一条 ROOM_OPEN(resumed) —— 房间是它的状态，
-        // 不需要客户端这边重新申报。
+        // 不需要客户端这边重新申报。但服务端可能已经没有这间房了（重启、被清、对方解散），
+        // 那就得把界面从房间里放出来，否则标签停在旧房间上，看着像「串台」。
+        this.armRoomResumeCheck()
         this.resyncSessions()
         break
 
