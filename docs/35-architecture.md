@@ -13,7 +13,7 @@
 │ Mac mini · 客户端 A       │        │  ECS · relay              │        │ Ubuntu · 客户端 B         │
 │                          │        │                           │        │                          │
 │ renderer (xterm.js 6)    │        │  asyncio + websockets     │        │ renderer (xterm.js 6)    │
-│   │  30 条 IPC 通道       │        │                           │        │   │  30 条 IPC 通道       │
+│   │  35 条 IPC 通道       │        │                           │        │   │  35 条 IPC 通道       │
 │ main · RelayClient ──────┼─/ctl──▶│  clients{}  nodes{}       │◀─/ctl──┼────── RelayClient · main │
 │   │        (JSON 信令)    │        │  sessions{} rooms{}       │        │        (JSON 信令)        │
 │   └──────── /d/<token> ──┼─二进制▶│  channels{} viewers{}     │◀─二进制┼────── /d/<token>         │
@@ -54,7 +54,7 @@
 
 | 进程 | 文件 | 负责 | 连接 |
 | --- | --- | --- | --- |
-| Electron main | `main/index.ts`（463 行） | 窗口、菜单、30 条 IPC、profile、sidecar 生命周期 | 出站 WSS × 1 + 每会话 1 |
+| Electron main | `main/index.ts`（463 行） | 窗口、菜单、35 条 IPC、profile、sidecar 生命周期 | 出站 WSS × 1 + 每会话 1 |
 | RelayClient | `main/relay-client.ts`（1654 行） | 信令状态机、会话表、房间、重连、心跳 | `/ctl`、`/d?role=ctl` |
 | 宿主 Agent | `agent/agent.ts`（406 行） | 收指令开/关 PTY、补快照、`HOST_EXIT` | `/agent` |
 | PtySession | `agent/session.ts`（301 行） | 一个 PTY + 环形缓冲 + 背压 + 数据通道重连 | `/d?role=agent` |
@@ -520,7 +520,7 @@ relay 挂了 = 所有连接断、所有房间关（30s 后 PTY 销毁）。当�
 server/relay.py                     1917  中继：鉴权/在线表/可见性/发号/房间/数据面/落盘
 tests/test_relay.py                 1041  50 个用例，FakeWS 驱动，覆盖串台/房间/可见性/数据面
 apps/desktop/src/
-  main/index.ts                      463  窗口、菜单、30 条 IPC、profile、sidecar 生命周期
+  main/index.ts                      463  窗口、菜单、35 条 IPC、profile、sidecar 生命周期
   main/relay-client.ts              1654  信令状态机、会话表、房间、四层重连、心跳
   main/profile.ts                    141  profile 解析/播种（一个目录 = 一个客户端）
   main/password.ts                    52  通话密码（明文 0600，默认 admin123）
@@ -530,7 +530,7 @@ apps/desktop/src/
   agent/session.ts                   301  node-pty、ring 256KB、背压、数据通道重连
   agent/identity.ts                  100  node id / 注册文件 / socket 路径
   agent/local-endpoint.ts            106  ~/.rpty/agents/<node>.sock 上的 whoami
-  shared/ipc.ts                      315  30 条 IPC 通道 + 所有跨进程类型
+  shared/ipc.ts                      315  35 条 IPC 通道 + 所有跨进程类型
   preload/index.ts                         contextBridge 暴露 window.rpty
   renderer/src/App.tsx              1238  设备列表/房间/标签/弹窗/只读/快捷键
   renderer/src/components/*.tsx       490  session-list、terminal-pane
