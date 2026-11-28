@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { BrowserWindow, Menu, app, ipcMain, shell } from 'electron'
 import type { MenuCommand, RelayConfig } from '../shared/ipc'
 import { IpcChannel } from '../shared/ipc'
+import { stopAgentHost, syncAgentHost } from './agent-host'
 import { RelayClient } from './relay-client'
 import {
   initProfile,
@@ -18,7 +19,7 @@ import {
   profilesRoot,
   seedProfile
 } from './profile'
-import { loadConfig, saveConfig, saveReadOnly } from './store'
+import { hostEnabled, loadConfig, saveConfig, saveHost, saveReadOnly } from './store'
 
 let win: BrowserWindow | null = null
 
@@ -76,6 +77,22 @@ const relay = new RelayClient({
   onRoomClosed: (reason, peerName, byMe) =>
     send(IpcChannel.RelayRoomClosed, { reason, peerName, byMe }),
 })
+
+/**
+ * 宿主开关的总闸：地址/token 来自保存的配置，开关关掉就真的不起进程。
+ *
+ * 单独抽出来是因为它有三个触发点：启动、连上 relay、用户在设置里改开关。
+ */
+function syncHost(): void {
+  const saved = loadConfig()
+  const url = (saved.url ?? '').trim()
+  const token = (saved.token ?? '').trim()
+  if (!hostEnabled() || !url || !token) {
+    stopAgentHost('宿主已关闭')
+    return
+  }
+  syncAgentHost(url, token)
+}
 
 function send(channel: string, payload: unknown): void {
   if (win && !win.isDestroyed()) {
@@ -180,6 +197,24 @@ function buildMenu(): void {
           }
         },
         { type: 'separator' },
+        // 应用既是控制端也是宿主：这个开关决定「别人能不能连进来开终端」。
+        // 默认开，装完就能用；不想被连的人可以关掉，宿主进程会跟着停。
+        {
+          label: '这台机器提供终端',
+          type: 'checkbox',
+          checked: hostEnabled(),
+          click: (item) => {
+            saveHost(item.checked)
+            syncHost()
+            send(
+              IpcChannel.AppNotice,
+              item.checked
+                ? '已开启：其他客户端可以在设备列表里连到这台机器开终端'
+                : '已关闭：本机不再提供终端，别人连不进来'
+            )
+          }
+        },
+        { type: 'separator' },
         { role: 'hide', label: '隐藏 rpty' },
         { role: 'quit', label: '退出 rpty' }
       ]
@@ -265,7 +300,8 @@ function registerIpc(): void {
     }
     try {
       const status = await relay.connect({ url, token })
-      saveConfig({ url, token, readOnly: relay.isReadOnly() })
+      saveConfig({ url, token, readOnly: relay.isReadOnly(), host: hostEnabled() })
+      syncHost()
       return status
     } catch (error) {
       return {
@@ -389,6 +425,8 @@ app.whenReady().then(() => {
 
   // 有保存过的配置就静默尝试一次，失败也留在连接页。
   const saved = loadConfig()
+  // 应用即宿主：装完这一个包，本机就能被别的客户端连进来开终端。
+  syncHost()
   // 只读开关在连之前就要生效，否则第一屏的键盘输入会漏出去。
   relay.setReadOnly(Boolean(saved.readOnly))
   if (saved.url && saved.token) {
@@ -413,6 +451,8 @@ app.on('before-quit', (event) => {
   if (quitting) return
   quitting = true
   event.preventDefault()
+  // 先让宿主跟 relay 告别（HOST_EXIT），否则另一端要干等一分钟才知道本机没了。
+  stopAgentHost('应用退出')
   void relay.disconnect().finally(() => {
     // disconnect() 里已经等过 80ms；这里再留一点余量给 relay 广播下线。
     setTimeout(() => app.exit(0), 120)

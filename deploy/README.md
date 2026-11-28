@@ -85,3 +85,60 @@ ditto release/mac/rpty.app /Applications/rpty.app
   `codesign --verify --strict --verbose=2 /Applications/rpty.app`。
 - 没有 notarize（缺 Developer ID + 公证凭据），所以 `spctl -a` 会报 `rejected`；
   本机构建的包没有 quarantine 属性，照常双击运行。要发给别人就得 Developer ID + `notarytool`。
+
+## 一个包 = 控制端 + 宿主（one-package-install）
+
+从 `openspec/changes/one-package-install` 起，安装包不再只是"控制端"：宿主是
+`apps/desktop/src/agent/`（Node + node-pty），由主进程以
+`ELECTRON_RUN_AS_NODE=1 process.execPath out/main/agent.js` 拉起，
+所以目标机器不需要 Node、不需要 Python、也不需要 pip 装 `websockets`。
+
+- 宿主身份沿用 `~/.rpty/agent.json` → `~/.rpty/agents/<node>.json` + `.sock`，
+  和 Python 版同一个注册表；`askLocalAgent()` 认 `sock` 字段（Windows 是命名管道）。
+- 关窗即退（先 `HOST_EXIT` 再断开），崩了按 1s→30s 退避重拉；日志在
+  `userData/rpty-agent.log`。
+- 菜单 `rpty → 这台机器提供终端` 是总闸，默认开；勾掉会停掉 sidecar，别人连不进来。
+
+### Linux（在 Ubuntu 本机打包，不交叉编译）
+
+```bash
+cd apps/desktop
+export PATH=$HOME/opt/node22/bin:$PATH
+# 1) 先给本机的 node-pty 编出 .node（用本地 node headers，避免联网）
+(cd node_modules/node-pty && npm_config_nodedir=$HOME/opt/node22 npx node-gyp@12 rebuild)
+# 2) 打包时不要再让 electron-rebuild 联网下 Electron headers
+pnpm build
+npx electron-builder --linux deb --config.npmRebuild=false
+```
+
+- `--config.npmRebuild=false` 是必须的：electron-builder 默认走 `@electron/rebuild`，
+  它去 GitHub / electronjs.org 取 Electron headers，国内网络会卡到超时。
+  node-pty 是 NAPI 模块，用本地 Node headers 编出来的同一个 `.node` 在 Electron 里也能加载。
+- 装完必须修沙箱权限，否则双击图标静默退出：
+  `sudo chown root:root /opt/rpty/chrome-sandbox && sudo chmod 4755 /opt/rpty/chrome-sandbox`。
+
+### macOS（两架构 + 自己的签名脚本）
+
+```bash
+cd apps/desktop
+export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
+pnpm build
+npx electron-builder --mac dir --x64 --arm64 -c.mac.identity=null
+node scripts/sign-mac.mjs release/mac/rpty.app         # 本机 x64
+node scripts/sign-mac.mjs release/mac-arm64/rpty.app   # 给 Apple Silicon 的朋友
+ditto release/mac/rpty.app /Applications/rpty.app
+```
+
+为什么自己签而不是交给 electron-builder：
+
+- 它固定给 codesign 传 `--timestamp`，等于**每个**二进制都联网向 Apple 要时间戳；
+  几百个文件，一个卡一两秒，整包签十几分钟，还容易被当成卡死杀掉流程 ——
+  被杀在签名中途就会留下"主程序签了、Frameworks 里 dylib 没签"的残包，
+  双击报 `Library not loaded: @rpath/libffmpeg.dylib ... completely unsigned`。
+- `scripts/sign-mac.mjs` 用同一个签名库（`@electron/osx-sign`），但每个文件都传
+  `--timestamp=none`。注意 osx-sign 里写 `timestamp: false` 没用（falsy 被当成
+  没设置），必须给字符串 `'none'`。
+- entitlements 用仓库里的 `build/entitlements.mac.plist`（allow-jit 等三条）；
+  缺了它 hardened runtime 会禁 JIT，Electron 起不来。
+- 仍然没有公证：发给朋友时让对方「右键 → 打开」，或
+  `xattr -dr com.apple.quarantine /Applications/rpty.app`。

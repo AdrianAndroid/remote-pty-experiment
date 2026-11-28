@@ -8,19 +8,25 @@
 function askLocalAgent(): Promise<string> {
   const dir = process.env.RPTY_REGISTRY || join(os.homedir(), '.rpty', 'agents')
   return new Promise((resolve) => {
-    let entries: { file: string; startedAt: number }[] = []
+    let entries: { file: string; startedAt: number; sock: string }[] = []
     try {
       entries = readdirSync(dir)
         .filter((name) => name.endsWith('.json'))
         .map((file) => {
           let startedAt = 0
+          let sock = ''
           try {
-            const raw = JSON.parse(readFileSync(join(dir, file), 'utf8')) as { started_at?: number }
+            const raw = JSON.parse(readFileSync(join(dir, file), 'utf8')) as {
+              started_at?: number
+              sock?: string
+            }
             startedAt = Number(raw.started_at ?? 0)
+            // Windows 的宿主用命名管道，地址跟文件名对不上 —— 认注册文件里写的那份。
+            sock = typeof raw.sock === 'string' ? raw.sock : ''
           } catch {
             // 坏文件就当没这个 agent
           }
-          return { file, startedAt }
+          return { file, startedAt, sock }
         })
         // 老的先问：同机多开时，先起来的那台就是这台机器的"正统"宿主
         .sort((a, b) => a.startedAt - b.startedAt)
@@ -38,7 +44,7 @@ function askLocalAgent(): Promise<string> {
         resolve('')
         return
       }
-      const sock = join(dir, entries[index].file.replace(/\.json$/, '.sock'))
+      const sock = entries[index].sock || join(dir, entries[index].file.replace(/\.json$/, '.sock'))
       let done = false
       let buffer = ''
       const socket = netConnect(sock)
