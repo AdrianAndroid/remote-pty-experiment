@@ -29,6 +29,11 @@ export interface AgentOptions {
 }
 
 export class Agent {
+  /** 心跳探测间隔：每 10s 发一次 ws ping，relay 的 pong 回来说明链路还活着。 */
+  private static readonly HEARTBEAT_EVERY_MS = 10_000
+  /** 超过这么久一个字节都没收到，就当连接已经死了，主动断开重连。 */
+  private static readonly HEARTBEAT_DEAD_MS = 40_000
+
   readonly relay: string
   readonly token: string
   readonly identity: AgentIdentity
@@ -42,6 +47,8 @@ export class Agent {
   private seq = 0
   private stopped = false
   private reconnectTimer: NodeJS.Timeout | null = null
+  private heartbeatTimer: NodeJS.Timeout | null = null
+  private lastSeenAt = 0
   private readonly hostname = hostname()
 
   constructor(opts: AgentOptions) {
@@ -145,9 +152,15 @@ export class Agent {
       this.log(`已连上 relay ${this.relay}（node=${this.identity.node}）`)
       this.send({ type: 'HELLO', node_id: this.identity.node, name: this.identity.name, platform: process.platform })
       this.sendSessionList()
+      this.startHeartbeat(ws)
+    })
+
+    ws.on('pong', () => {
+      this.lastSeenAt = Date.now()
     })
 
     ws.on('message', (raw: WebSocket.RawData) => {
+      this.lastSeenAt = Date.now()
       let message: Record<string, unknown>
       try {
         message = JSON.parse(raw.toString()) as Record<string, unknown>
@@ -163,6 +176,7 @@ export class Agent {
 
     ws.on('close', () => {
       if (this.ws === ws) this.ws = null
+      this.stopHeartbeat()
       if (this.stopped) return
       const delay = this.backoff
       this.backoff = Math.min(this.backoff * 2, 30_000)
@@ -175,11 +189,50 @@ export class Agent {
   private dropSignal(): void {
     const ws = this.ws
     this.ws = null
+    this.stopHeartbeat()
     if (!ws) return
     try {
       ws.close()
     } catch {
       // 已经断了
+    }
+  }
+
+  // 半开连接（对端进程没了、NAT 掉了）时 'close' 事件可能永远不来：
+  // 进程还在、socket 还在，但 relay 早已把我们踢掉，界面就停在「已连上」的假状态。
+  // 靠 ping/pong 往返探测：连续 HEARTBEAT_DEAD_MS 收不到任何数据就主动断掉重连。
+  private startHeartbeat(ws: WebSocket): void {
+    this.stopHeartbeat()
+    this.lastSeenAt = Date.now()
+    const tick = setInterval(() => {
+      if (this.ws !== ws) {
+        this.stopHeartbeat()
+        return
+      }
+      if (Date.now() - this.lastSeenAt > Agent.HEARTBEAT_DEAD_MS) {
+        this.log(`${Math.round(Agent.HEARTBEAT_DEAD_MS / 1000)}s 没收到 relay 任何数据，判定连接已死，主动重连`)
+        this.stopHeartbeat()
+        try {
+          ws.terminate()
+        } catch {
+          // ignore
+        }
+        return
+      }
+      try {
+        ws.ping()
+      } catch {
+        // ignore
+      }
+    }, Agent.HEARTBEAT_EVERY_MS)
+    tick.unref?.()
+    this.heartbeatTimer = tick
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
     }
   }
 

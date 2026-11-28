@@ -211,6 +211,11 @@ export class RelayClient {
   private readOnly = false
   private reconnectTimer: NodeJS.Timeout | null = null
   private resyncTimer: NodeJS.Timeout | null = null
+  /** ctl 心跳：半开连接时 'close' 可能永远不来，只能靠 ping/pong 自己判定。 */
+  private heartbeatTimer: NodeJS.Timeout | null = null
+  private lastSeenAt = 0
+  private static readonly HEARTBEAT_EVERY_MS = 10_000
+  private static readonly HEARTBEAT_DEAD_MS = 40_000
   /** 节点离线后等多久算「宿主真的没了」。网络抖动不该把标签清掉。 */
   private static readonly NODE_GONE_MS = 30000
   /** 与服务端 MAX_CLIENTS 保持一致，只用于提示文案。 */
@@ -582,6 +587,50 @@ export class RelayClient {
     }
   }
 
+  /**
+   * ctl 的心跳探测器。
+   *
+   * 半开连接是最坑的状态：进程活着、socket 也还在，但 relay 早把这端踢了（或 relay 重建过），
+   * close 事件永远不来，界面就一直停在「已连上、房间里」的假状态 —— 一边显示"终端 50 共享"，
+   * 另一边新建的房间是空的，看起来就像"两边不同步"。
+   *
+   * 每 10s 发一个 ws ping（relay 的 websockets 会自动 pong），40s 一个字节都没收到就 terminate，
+   * 走正常的 close → onCtlClosed → 重连流程。
+   */
+  private startHeartbeat(ws: WebSocket): void {
+    this.stopHeartbeat()
+    this.lastSeenAt = Date.now()
+    const tick = setInterval(() => {
+      if (this.ctl !== ws) {
+        this.stopHeartbeat()
+        return
+      }
+      if (Date.now() - this.lastSeenAt > RelayClient.HEARTBEAT_DEAD_MS) {
+        this.stopHeartbeat()
+        try {
+          ws.terminate()
+        } catch {
+          // ignore
+        }
+        return
+      }
+      try {
+        ws.ping()
+      } catch {
+        // ignore
+      }
+    }, RelayClient.HEARTBEAT_EVERY_MS)
+    tick.unref?.()
+    this.heartbeatTimer = tick
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+  }
+
   private wsUrl(path: string): string {
     const base = (this.config?.url ?? '').replace(/\/+$/, '')
     const sep = path.includes('?') ? '&' : '?'
@@ -633,9 +682,15 @@ export class RelayClient {
 
       ws.on('open', () => {
         // 等 HELLO 再算真正在线。
+        this.startHeartbeat(ws)
+      })
+
+      ws.on('pong', () => {
+        this.lastSeenAt = Date.now()
       })
 
       ws.on('message', (raw, isBinary) => {
+        this.lastSeenAt = Date.now()
         if (isBinary) return
         let msg: Record<string, unknown>
         try {
@@ -652,6 +707,7 @@ export class RelayClient {
 
       ws.on('close', (code: number) => {
         clearTimeout(timer)
+        this.stopHeartbeat()
         if (this.ctl === ws) this.ctl = null
         // 4010 = 服务端名额满了。这不是「网络抖动」：重连只会继续撞墙，
         // 还会把窗口拖成一直「正在重连…」。
