@@ -59,7 +59,7 @@ const relay = new RelayClient({
   onState: (leafId, state, message) =>
     send(IpcChannel.SessionStateChanged, { leafId, state, message }),
   onExit: (leafId, exitCode) => send(IpcChannel.SessionExit, { leafId, exitCode }),
-  onAdopted: (leafId, sessionId, cols, rows, owned, index, node, owner) =>
+  onAdopted: (leafId, sessionId, cols, rows, owned, index, node, owner, isPrivate) =>
     send(IpcChannel.SessionAdopted, {
       leafId,
       sessionId,
@@ -68,7 +68,8 @@ const relay = new RelayClient({
       owned,
       index,
       node,
-      owner
+      owner,
+      private: isPrivate
     }),
   onError: (code, message) => send(IpcChannel.RelayError, { code, message }),
   onOwned: (leafId, owned) => send(IpcChannel.SessionOwned, { leafId, owned }),

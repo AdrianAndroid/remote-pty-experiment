@@ -325,6 +325,51 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.relay.sessions["r1"].index, 1, "房间自己的编号从 1 开始")
         self.assertEqual(self.relay.sessions["r2"].index, 2)
 
+    async def test_private_create_in_room_stays_private(self) -> None:
+        """房间里选「我的这台机器」开终端：只我看得见，对面一行都拿不到。"""
+        agent = await self.agent("n1")
+        a = await self.client("c1", host="n1")
+        b = await self.client("c2", host="n1")
+        await self.open_room(a, "c1", b, "c2")
+
+        # 共享终端：进房间
+        await self.create(a, sid="shared", token="ts")
+        self.assertEqual(self.relay.sessions["shared"].room, self.relay.clients["c1"].room)
+
+        # 本机私有终端：带 private 标记，不进房间、只挂创建者
+        await self.feed(
+            a,
+            {
+                "type": "SESSION_CREATE",
+                "session_id": "mine",
+                "data_token": "tm",
+                "cols": 100,
+                "rows": 30,
+                "target": "n1",
+                "private": True,
+            },
+        )
+        session = self.relay.sessions["mine"]
+        self.assertEqual(session.room, "", "选了本机就不该塞进房间")
+        self.assertEqual(session.owner, "c1")
+
+        # 宿主把两个会话都报上来，名单按可见域分发给两个人
+        await self.feed(
+            agent,
+            {
+                "type": "SESSION_LIST",
+                "sessions": [
+                    {"session_id": "shared", "data_token": "ts", "cols": 80, "rows": 24},
+                    {"session_id": "mine", "data_token": "tm", "cols": 80, "rows": 24},
+                ],
+            },
+        )
+        rows_b = [r["session_id"] for r in b.last("SESSION_LIST")["sessions"]]
+        rows_a = [r["session_id"] for r in a.last("SESSION_LIST")["sessions"]]
+        self.assertIn("shared", rows_b, "房间里的共享终端两边都该看到")
+        self.assertNotIn("mine", rows_b, "对面不该看到我本机开的私有终端")
+        self.assertIn("mine", rows_a, "我自己要能看到")
+
     async def test_room_open_does_not_pull_private_sessions(self) -> None:
         """点进对方机器只看到那台机器：建房不搬私有终端，对面一行都不该冒出来。"""
         agent = await self.agent("n1")
