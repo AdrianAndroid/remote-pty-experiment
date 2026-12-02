@@ -92,6 +92,9 @@ code {
 .pane__host {
   width: 100%;
   height: 100%;
+  /* 文字不要贴着侧栏和窗口边缘：终端也需要内边距。 */
+  padding: 8px 10px 6px 10px;
+  box-sizing: border-box;
   /* 镜像端锁到 PTY 尺寸时可能略大于容器，裁掉而不是盖到别的区域上。 */
   overflow: hidden;
 }
@@ -100,6 +103,7 @@ code {
 .pane__wrap {
   width: 100%;
   height: 100%;
+  box-sizing: border-box;
   transform-origin: top left;
 }
 
@@ -109,10 +113,42 @@ code {
 
 .pane__host .xterm-viewport {
   background: transparent !important;
-  scrollbar-width: thin;
+  /* 滚动条会压住最后一列（截图里 "? for shortcut" 被裁掉）。
+     隐藏它，滚轮/触控板照常滚动，文字不再被遮。 */
+  scrollbar-width: none;
+}
+
+.pane__host .xterm-viewport::-webkit-scrollbar {
+  width: 0;
+  height: 0;
 }
 
 /* ---------------------------------------------------------------- 侧栏 */
+
+/*
+ * macOS 红绿灯必须留在 no-drag 区。
+ *
+ * 整条侧栏/顶栏设成 drag 时，左上角那 120×38 也归拖拽区管：
+ * 点红 X 会被当成"开始拖窗口"（点不动），在那块拖动还会和原生按钮抢事件（窗体抖）。
+ * 所以给三个会盖住红绿灯的容器各挖一块 no-drag，其余部分仍可拖。
+ */
+.sidebar,
+.devices__head,
+.connect {
+  position: relative;
+}
+
+.sidebar::before,
+.devices__head::before,
+.connect::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 120px;
+  height: 38px;
+  -webkit-app-region: no-drag;
+}
 
 .sidebar {
   display: flex;
@@ -123,7 +159,18 @@ code {
   border-right: 1px solid var(--line);
   /* 给 macOS 红绿灯留位 */
   padding-top: 38px;
-  -webkit-app-region: drag;
+  -webkit-app-region: no-drag;
+}
+
+/* 拖窗口的把手放在品牌这一行，不再让整条侧栏都是拖拽区。 */
+.sidebar__head .iconbtn,
+.sidebar__head button {
+  -webkit-app-region: no-drag;
+}
+
+.modebtn,
+.backbtn {
+  -webkit-app-region: no-drag;
 }
 
 .sidebar--collapsed {
@@ -131,7 +178,6 @@ code {
   flex: 0 0 56px;
 }
 
-.sidebar__head,
 .sidebar__section,
 .tablist,
 .newtab,
@@ -145,6 +191,7 @@ code {
   justify-content: space-between;
   gap: 6px;
   padding: 0 10px 10px;
+  -webkit-app-region: drag;
 }
 
 .sidebar__brand {

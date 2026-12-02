@@ -63,6 +63,8 @@ export const IpcChannel = {
   SessionIndexed: 'session:indexed',
   /** 主 -> 渲染：这条终端被改名了（自己改的、或房间里对方改的） */
   SessionRenamed: 'session:renamed',
+  /** 主 -> 渲染：数据通道重新订阅前先清屏，避免重放的快照叠在旧画面上 */
+  SessionReset: 'session:reset',
   SessionData: 'session:data',
   SessionStateChanged: 'session:state',
   SessionExit: 'session:exit',
@@ -336,6 +338,8 @@ export interface RptyBridge {
   onIndexed(handler: (payload: SessionIndexedPayload) => void): () => void
   /** 终端被改名（自己或对方）：两端标题一起变 */
   onRenamed(handler: (payload: SessionRenamedPayload) => void): () => void
+  /** 数据通道要重新订阅了：先清掉旧画面，再让重放的快照从干净状态画起 */
+  onReset(handler: (payload: { leafId: string }) => void): () => void
   onStatus(handler: (payload: RelayStatus) => void): () => void
   /** 房间关了：回列表并说明是对方离开还是超时 */
   onRoomClosed(

@@ -81,6 +81,7 @@ const relay = new RelayClient({
   onResized: (leafId, cols, rows) => send(IpcChannel.SessionResized, { leafId, cols, rows }),
   onIndexed: (leafId, index) => send(IpcChannel.SessionIndexed, { leafId, index }),
   onRenamed: (leafId, title) => send(IpcChannel.SessionRenamed, { leafId, title }),
+  onReset: (leafId) => send(IpcChannel.SessionReset, { leafId }),
   onRoomClosed: (reason, peerName, byMe) =>
     send(IpcChannel.RelayRoomClosed, { reason, peerName, byMe }),
 })

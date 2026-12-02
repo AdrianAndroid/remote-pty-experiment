@@ -43,6 +43,9 @@ export function TerminalPane({
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const webglRef = useRef<WebglAddon | null>(null)
+  /** 布局回调是长生命周期闭包，不能读首次渲染的 active。 */
+  const activeRef = useRef(active)
+  activeRef.current = active
 
   const attachWebgl = useCallback(() => {
     const term = termRef.current
@@ -89,10 +92,14 @@ export function TerminalPane({
       // 一发出去 PTY 就被压成 10 列，画面全错。等真正可见那一次再量。
       if (host.offsetWidth < 40 || host.offsetHeight < 40) return
       wrap.style.transform = 'none'
+      // 行列没变就别再发一次 SIGWINCH：TUI 正在绘制时被 resize 打断会留下半帧旧内容。
       try {
+        const dims = fit.proposeDimensions()
+        if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return
+        if (term.cols === dims.cols && term.rows === dims.rows) return
         fit.fit()
       } catch {
-        // 容器还没量到尺寸，等 ResizeObserver 再来一次。
+        // 容器还没量到尺寸，等下一次布局再来。
       }
       return
     }
@@ -104,13 +111,25 @@ export function TerminalPane({
 
     const screen = wrap.querySelector('.xterm-screen') as HTMLElement | null
     if (!screen) return
-    const hr = host.getBoundingClientRect()
+    // 用 wrap 的内容区（不含 padding）当可视范围：host 的 padding 是留白，不算画面。
+    const vw = wrap.clientWidth
+    const vh = wrap.clientHeight
     const sw = screen.offsetWidth
     const sh = screen.offsetHeight
-    if (!hr.width || !hr.height || !sw || !sh) return
-    // 容器装不下（对方窗口更大）：整体等比缩小，别裁掉下半截。
-    const scale = Math.min(1, hr.width / sw, hr.height / sh)
-    wrap.style.transform = scale < 0.995 ? `scale(${scale.toFixed(4)})` : 'none'
+    if (!vw || !vh || !sw || !sh) return
+
+    // 装得下就居中，绝不缩放 —— transform: scale 会把画布文字弄糊，
+    // 而且 xterm 的鼠标坐标不认 CSS 缩放，选区会整体错位。
+    // 只有对方窗口更大、画面确实装不下时才退化成缩放，避免裁掉内容。
+    if (sw <= vw + 1 && sh <= vh + 1) {
+      const dx = Math.round((vw - sw) / 2)
+      const dy = Math.round((vh - sh) / 2)
+      wrap.style.transform =
+        dx || dy ? `translate(${dx}px, ${dy}px)` : 'none'
+      return
+    }
+    const scale = Math.min(vw / sw, vh / sh)
+    wrap.style.transform = `scale(${scale.toFixed(4)})`
   }, [sizeLock])
 
   // 创建实例，只在 leafId 变化时重建。
@@ -149,15 +168,21 @@ export function TerminalPane({
       if (incoming === leafId) term.write(data)
     })
 
+    // 数据通道重新订阅：relay 会把环形缓冲再放一遍。必须先清屏，
+    // 否则重放的快照会叠在旧画面上（状态栏重复、文字错行）。
+    const offReset = window.rpty.onReset(({ leafId: incoming }) => {
+      if (incoming === leafId) term.reset()
+    })
+
     // 订阅建好之后再通知主进程「可以灌了」，这样攒住的快照和增量才有人接。
     window.rpty.ready(leafId)
 
     const host = hostRef.current
-    // 窗口拖拽/最大化过程中会连续量到中间尺寸，等一帧再算，
-    // 否则会按一个偏小的容器算出缩放比例，之后就卡在那儿不动了。
+    // 窗口拖拽/缩放时只等一帧再量：等到 120ms 会看到画面一顿一顿地追尺寸，
+    // 而「行列没变就不发 SIGWINCH」已经挡住了多余的重排，不需要再压延迟。
     let pending = 0
     const schedule = (): void => {
-      if (!active) return
+      if (!activeRef.current) return
       if (pending) cancelAnimationFrame(pending)
       pending = requestAnimationFrame(() => {
         pending = 0
@@ -170,6 +195,7 @@ export function TerminalPane({
 
     return () => {
       offData()
+      offReset()
       // 先告诉主进程「这块画面没了」，它才会把后续字节攒起来等下一块画面。
       window.rpty.unready(leafId)
       observer.disconnect()

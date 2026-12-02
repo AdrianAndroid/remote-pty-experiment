@@ -90,14 +90,21 @@ function writeTabStore(store: TabStore): void {
   }
 }
 
-/** 粗估一个尺寸给新 PTY，随后 fit() 会校准并发 SESSION_RESIZE。 */
+/**
+ * 粗估一个尺寸给新 PTY，随后 fit() 会校准并发 SESSION_RESIZE。
+ *
+ * 之前量的是「当前 active 的面板」——新建第一个终端时它还不存在，
+ * 新建后续终端时量到的是上一个标签的尺寸。改成量舞台本身，新终端一挂上就是对的，
+ * 少一次创建后的 SIGWINCH（TUI 最怕开局被 resize 打断）。
+ * 除数按 13px / lineHeight 1.2 的单元格（约 7.9 × 15.8）估。
+ */
 function estimateSize(): { cols: number; rows: number } {
-  const host = document.querySelector('.pane--active .pane__host') as HTMLElement | null
-  const width = host?.clientWidth ?? window.innerWidth - 232
-  const height = host?.clientHeight ?? window.innerHeight - 40
+  const stage = document.querySelector('.stage') as HTMLElement | null
+  const width = (stage?.clientWidth ?? window.innerWidth - 216) - 28
+  const height = (stage?.clientHeight ?? window.innerHeight) - 32
   return {
-    cols: Math.max(20, Math.floor(width / 8.4)),
-    rows: Math.max(8, Math.floor(height / 17))
+    cols: Math.max(20, Math.floor(width / 7.9)),
+    rows: Math.max(8, Math.floor(height / 15.8))
   }
 }
 

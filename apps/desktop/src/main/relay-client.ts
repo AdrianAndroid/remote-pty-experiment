@@ -127,6 +127,12 @@ interface RemoteSession {
   title: string
   /** 本端第一次看到这个会话的时间。列表还没回来时不急着判它死了。 */
   createdAt: number
+  /** 本次数据通道打开后收到的字节数。用来判断「订阅成功但没拿到快照」。 */
+  bytesSinceOpen: number
+  /** 连续几次打开都没有任何字节：超过次数就停手，别无限重连。 */
+  emptyRetries: number
+  /** 打开后等快照的计时器。到点没字节就重订阅一次。 */
+  snapshotTimer: NodeJS.Timeout | null
 }
 
 export interface RelayHandlers {
@@ -154,6 +160,8 @@ export interface RelayHandlers {
   onIndexed(leafId: string, index: number): void
   /** 这条终端改名了（可能是对方改的）：两端标题必须一起变。 */
   onRenamed(leafId: string, title: string): void
+  /** 数据通道重新订阅前先清屏：快照是字节流，不清会和旧画面叠在一起。 */
+  onReset(leafId: string): void
   /** 整个节点的终端都没了（宿主退出 / 离线超时）：标签要真删掉，不是变灰。 */
   onRemoved(leafId: string): void
   /** 房间关了（对方离开 / 我主动离开 / 宽限超时）：带原因、对方名字、是不是我走的。 */
@@ -1118,6 +1126,14 @@ export class RelayClient {
       if (!this.room && ownerId && ownerId !== this.clientId) continue
       const existing = this.bySessionId.get(sid)
       if (existing) {
+        // data_token 变了（宿主重开过这条 PTY）：继续用旧 token 只会挂在一条
+        // 没有 agent 的通道上，永远等不到快照 —— 表现就是一直空屏。换 token 重订阅。
+        if (token && token !== existing.dataToken) {
+          existing.dataToken = token
+          this.closeData(existing)
+          this.openData(existing)
+          continue
+        }
         // 归属会变：可能是这个客户端重启前开的（relay 有记录），
         // 也可能是另一个窗口开的。变了就得把「共享」标撕掉或贴上。
         const owned = this.isMine(sid, ownerId)
@@ -1274,7 +1290,10 @@ export class RelayClient {
       node,
       index,
       title,
-      createdAt: Date.now()
+      createdAt: Date.now(),
+      bytesSinceOpen: 0,
+      emptyRetries: 0,
+      snapshotTimer: null
     }
     this.sessions.set(leafId, session)
     this.bySessionId.set(sessionId, session)
@@ -1348,7 +1367,10 @@ export class RelayClient {
       node: nodeId,
       index: 0,
       title: '',
-      createdAt: Date.now()
+      createdAt: Date.now(),
+      bytesSinceOpen: 0,
+      emptyRetries: 0,
+      snapshotTimer: null
     }
     this.sessions.set(leafId, session)
     this.bySessionId.set(sessionId, session)
@@ -1462,8 +1484,21 @@ export class RelayClient {
       this.pendingReady.add(leafId)
       return
     }
-    this.readyLeaves.add(leafId)
+    const session = this.sessions.get(leafId)!
     const queue = this.buffered.get(leafId)
+    // 新挂上来的画面，数据通道却还开着、也没有待灌的字节 —— 说明上一块画面
+    // （渲染进程重载 / 窗口恢复）已经没了，而旧 viewer 还挂在 relay 上。
+    // 重新订阅一次，让 relay 重放快照；否则这个 xterm 会永远停在空白。
+    if (
+      !queue &&
+      Date.now() - session.createdAt > 3000 &&
+      session.dataWs &&
+      session.dataWs.readyState === WebSocket.OPEN
+    ) {
+      this.closeData(session)
+      this.openData(session)
+    }
+    this.readyLeaves.add(leafId)
     if (!queue) return
     this.buffered.delete(leafId)
     this.bufferedBytes.delete(leafId)
@@ -1559,6 +1594,29 @@ export class RelayClient {
       if (session.state === 'disconnected') {
         this.handlers.onState(session.leafId, 'active')
       }
+      // 新订阅在 relay 眼里就是一个新 viewer：它会重放环形缓冲。先清屏，
+      // 否则重放的 256KB 会叠在旧画面上 —— 状态栏重复、文字错位都是这么来的。
+      session.bytesSinceOpen = 0
+      this.handlers.onReset(session.leafId)
+      if (session.snapshotTimer) clearTimeout(session.snapshotTimer)
+      session.snapshotTimer = setTimeout(() => {
+        session.snapshotTimer = null
+        if (session.dataWs !== ws || session.state === 'exited') return
+        if (session.bytesSinceOpen > 0) return
+        // 订阅成功但一个字节都没来：多半是连上时宿主还没挂到这条通道，
+        // relay 直接把它标成 ready 而不补快照。重订阅一次就能拿到。
+        if (session.emptyRetries >= 2) {
+          this.handlers.onState(session.leafId, 'disconnected', '画面没有回来，请重新连接')
+          return
+        }
+        session.emptyRetries += 1
+        try {
+          ws.close()
+        } catch {
+          // 已经断了
+        }
+      }, 5000)
+      session.snapshotTimer.unref?.()
       // 补发连接建立前攒下的按键。
       const queued = session.pending.splice(0)
       for (const chunk of queued) {
@@ -1574,6 +1632,12 @@ export class RelayClient {
       if (!isBinary) return
       // 复制一份，避免底层 buffer 被复用后渲染层拿到脏数据。
       const buf = Buffer.from(raw as Buffer)
+      session.bytesSinceOpen += buf.length
+      session.emptyRetries = 0
+      if (session.snapshotTimer) {
+        clearTimeout(session.snapshotTimer)
+        session.snapshotTimer = null
+      }
       if (!this.readyLeaves.has(session.leafId)) {
         const queue = this.buffered.get(session.leafId) ?? []
         // 上限 1MB，超了从头丢：宁可少一段历史也不能把内存吃干。
@@ -1592,6 +1656,10 @@ export class RelayClient {
 
     ws.on('close', () => {
       if (session.dataWs === ws) session.dataWs = null
+      if (session.snapshotTimer) {
+        clearTimeout(session.snapshotTimer)
+        session.snapshotTimer = null
+      }
       if (session.state === 'exited') return
       // agent 会自己重连；控制端这边也定时重试，两端都会重放缓冲。
       if (session.dataTimer) return
@@ -1611,6 +1679,10 @@ export class RelayClient {
     if (session.dataTimer) {
       clearTimeout(session.dataTimer)
       session.dataTimer = null
+    }
+    if (session.snapshotTimer) {
+      clearTimeout(session.snapshotTimer)
+      session.snapshotTimer = null
     }
     const ws = session.dataWs
     session.dataWs = null

@@ -14,10 +14,12 @@ export const TERMINAL_OPTIONS: ITerminalOptions = {
   cursorBlink: true,
   cursorStyle: 'block',
 
-  fontSize: 13.5,
-  fontWeight: '300',
+  // 整数字号 + 常规字重：13.5/300 这类分数度量在 WebGL 下会出现亚像素行偏移，
+  // 表现为越靠下文字越容易和相邻行叠一起。行高同样取 1.2 的整数值。
+  fontSize: 13,
+  fontWeight: '400',
   fontWeightBold: '500',
-  lineHeight: 1.25,
+  lineHeight: 1.2,
   letterSpacing: 0,
 
   scrollback: 5000,
