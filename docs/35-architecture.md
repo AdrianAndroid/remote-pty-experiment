@@ -4,6 +4,18 @@
 > `docs/00`–`docs/34` 是按时间追加的设计日志，其中 `02`（固定 agent/terminal 角色）、`10`（对称 Peer 的早期草案）、`15`（邀请式配对）已被实现取代；`openspec/changes/` 是每个功能的变更单。
 > 读代码前先读这一份，再按需回查历史。
 
+> **2026-12-04 更新：配对号成为终端的父键。**
+> 这一份里凡写到「房间拥有终端 / 关房销毁 PTY / `session.room` / `claimed` 认领 / `scope_seq`」的段落都已过期。
+> 现在的语义（以 `openspec/changes/archive/2026-12-02-pair-persistent-sessions/proposal.md` 为准）：
+>
+> - 两个永久 client id 组成一个配对号（`p + sha256(sorted)[:12]`），relay 只存 `pairs`；
+> - `Session.pair` 是父键：配对号查不到 = 记录作废（`_retire_session` 顺手关掉宿主 PTY）；
+> - `Room` 折进 `Pair.active/state`，通话只是配对的一个状态，**关通话一个 PTY 都不杀**；
+> - 会话编号由创建端给，relay 只在缺号时兜底 `max+1`；
+> - 口令哈希（PBKDF2，120k 轮）在客户端算，relay 只做 64 位 hex 定长比较；
+> - `claimed / claimant / default_claimant / room.borrowed / pairs_summary / session_room` 全部删除；
+> - relay 状态文件只剩 `owners / index / pairs / session_pair / titles`（几 KB）。
+
 ---
 
 ## 0. 一页速览

@@ -48,17 +48,21 @@ MacBook Pro（随身）               云主机 relay.example.com             �
 ## 三、relay（云主机）
 
 ```bash
-cd /opt/rpty
-docker compose ps                 # 应看到 rpty-relay  Up
+cd /opt/1panel/apps/rpty
+docker compose ps                 # 应看到 rpty-relay  Up (healthy)
 docker compose logs -f --tail 50  # 排障
-docker compose restart            # 重启
+docker compose restart relay      # 重启（只重启这一个服务）
 ```
 
 - 容器名 `rpty-relay`，`network_mode: host`，监听 `127.0.0.1:8765`
 - `restart: always`，服务器重启自动回来
 - 健康检查：`curl https://relay.example.com/healthz`
   返回 `{"ok":true,"agent":true,"ctl":false,"sessions_opened":N,...}`
-- token 在 `/opt/rpty/.env` 的 `RPty_TOKEN`，两端必须一致
+- token 在 `/opt/1panel/apps/rpty/.env` 的 `RPty_TOKEN`，两端必须一致
+- `relay.py` 是 **bind-mount**（`./relay.py:/app/relay.py:ro`）：改 relay 只需
+  `scp relay.py` 过去 + `docker compose restart relay`，**不要 rebuild 镜像**
+  （这台机器 1.6GiB，重建要几分钟，还可能把别的容器一起打下来）
+- 状态文件 `data/relay-state.json`，只有 `owners / index / pairs / session_pair / titles`
 
 反代配置：`/opt/1panel/www/conf.d/relay.example.com.conf`（443 反代 + WebSocket upgrade + `proxy_read_timeout 3600s`）。
 
@@ -97,7 +101,14 @@ open /Applications/rpty.app
 
 1. MacBook Pro 改代码 → `git push`
 2. Mac mini：`cd ~/rpty && git pull && launchctl kickstart -k gui/$(id -u)/com.example.rpty-agent`
-3. 服务器（改了 relay 时）：把新的 `server/*` 同步到 `/opt/rpty/`，`docker compose up -d --build`
+3. 服务器（改了 relay 时）：
+   ```bash
+   scp server/relay.py root@<host>:/tmp/relay.py.new
+   ssh root@<host> 'cd /opt/1panel/apps/rpty && cp relay.py /tmp/relay.py.prev \
+     && install -m 644 /tmp/relay.py.new relay.py && docker compose restart relay'
+   # 回滚：install -m 644 /tmp/relay.py.prev relay.py && docker compose restart relay
+   ```
+   注意：**口令协议、`session.pair` 语义不兼容旧客户端**，relay 与两端客户端要一起升。
 4. 客户端：`pnpm pack:mac`，把 `release/mac-arm64/rpty.app` 覆盖到 `/Applications/`
 
 ## 七、排障对照表

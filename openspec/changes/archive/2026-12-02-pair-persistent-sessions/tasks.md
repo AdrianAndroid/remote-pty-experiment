@@ -14,7 +14,9 @@
 - [x] 客户端：`ROOM_CLOSED` 只清非配对会话；落到配对桌面（对方离线也在）
 - [x] 渲染层：tab store v3 分桶（`mine` / `pair:<id>`，v2 迁移）、设备列表常驻配对卡、解除配对入口
 - [x] pytest（59 passed）+ `flake8` + `pnpm typecheck` + `pnpm build` 全绿
-- [ ] 部署新 relay（云主机）+ 重打包两端客户端（密码协议不兼容，必须同时升）
+- [x] 部署 relay 到 `/opt/1panel/apps/rpty`（2026-12-04，bind-mount + restart，未重建镜像）
+- [x] 本机重打包并覆盖安装客户端（自签、`pbkdf2Sync` 已进包）
+- [ ] 另一台机器（Mac mini）升级客户端 —— 旧协议会被 `password_bad_hash` 拒
 
 ## M2 · 宿主本地终端清单：重开按清单重建
 
