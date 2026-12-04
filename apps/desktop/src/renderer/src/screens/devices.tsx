@@ -12,7 +12,7 @@
  * 但不写跟谁在通话 —— 小黑屋不该在墙上挂牌子。
  */
 
-import type { ClientInfo } from '../../../shared/ipc'
+import type { ClientInfo, PairView } from '../../../shared/ipc'
 
 /**
  * 宿主系统标签。两台机器名字都叫 zhaojian 的时候（MacBook 与 Ubuntu 台式机），
@@ -51,6 +51,10 @@ interface DevicesScreenProps {
   onReload: () => void
   /** 回到自己的终端（「我」那条不给点，但总得有条路回去） */
   onOpenMine?: () => void
+  /** 我的持久配对：有就常驻一张卡（对方离线也在） */
+  pair?: PairView | null
+  /** 进配对桌面：不进通话也能看这段配对下的终端 */
+  onOpenPair?: () => void
 }
 
 export function DevicesScreen({
@@ -65,7 +69,9 @@ export function DevicesScreen({
   passwordIsDefault = false,
   onExitRelay,
   onReload,
-  onOpenMine
+  onOpenMine,
+  pair,
+  onOpenPair
 }: DevicesScreenProps): React.JSX.Element {
   // 「我」永远排第一，其余按"有宿主可进"优先
   const sorted = [...clients].sort((a, b) => {
@@ -127,6 +133,45 @@ export function DevicesScreen({
       </header>
 
       <div className="devices__body">
+        {pair && (
+          <>
+            <h1>已配对</h1>
+            <p className="devices__hint">
+              配对关系是长期的：这段配对下的终端关房不销毁、对方离线也还在，
+              两边桌面都看得到。不想继续就进配对桌面里点「解除配对」。
+            </p>
+            <ul className="devices__list">
+              <li>
+                <button
+                  type="button"
+                  className="devicecard devicecard--pair"
+                  onClick={onOpenPair}
+                  title="进入配对桌面：看这段配对下的全部终端"
+                >
+                  <span
+                    className={
+                      pair.peerOnline === false
+                        ? 'devicecard__dot devicecard__dot--off'
+                        : 'devicecard__dot'
+                    }
+                  />
+                  <span className="devicecard__main">
+                    <span className="devicecard__name">
+                      {pair.peer.name || pair.peer.client.slice(0, 8) || '对方'}
+                      <em className="devicecard__badge devicecard__badge--pair">配对</em>
+                      {pair.peerOnline === false && (
+                        <em className="devicecard__badge devicecard__badge--off">离线</em>
+                      )}
+                    </span>
+                    <span className="devicecard__meta">配对终端长期保留 · 进配对桌面查看</span>
+                  </span>
+                  <span className="devicecard__go">进入 →</span>
+                </button>
+              </li>
+            </ul>
+          </>
+        )}
+
         <h1>在线客户端</h1>
         <p className="devices__hint">
           点一个客户端，输入它的通话密码，两个人就直接进入一对一的私密房间 ——
@@ -189,6 +234,9 @@ export function DevicesScreen({
                           <em className="devicecard__badge devicecard__badge--call">
                             {item.reconnecting ? '通话中 · 重连中' : '通话中'}
                           </em>
+                        )}
+                        {!isSelf && item.paired && !inCall && (
+                          <em className="devicecard__badge devicecard__badge--pair">已配对</em>
                         )}
                         {!isSelf && !inCall && item.password_default && (
                           <em className="devicecard__badge devicecard__badge--warn">默认密码</em>

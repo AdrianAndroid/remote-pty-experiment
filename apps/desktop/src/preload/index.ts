@@ -33,6 +33,9 @@ const bridge: RptyBridge = {
   joinRoom: (clientId: string, password: string) =>
     ipcRenderer.invoke(IpcChannel.RoomJoin, { clientId, password }),
   leaveRoom: () => ipcRenderer.invoke(IpcChannel.RoomLeave),
+  openPair: () => ipcRenderer.invoke(IpcChannel.PairOpen),
+  closePair: () => ipcRenderer.invoke(IpcChannel.PairClose),
+  unpair: () => ipcRenderer.invoke(IpcChannel.PairUnpair),
   getPasswordInfo: () => ipcRenderer.invoke(IpcChannel.PasswordInfo),
   setPassword: (password: string) => ipcRenderer.invoke(IpcChannel.PasswordSet, password),
   resetIdentity: () => ipcRenderer.invoke(IpcChannel.IdentityReset),
@@ -67,6 +70,7 @@ const bridge: RptyBridge = {
   onRenamed: subscribe(IpcChannel.SessionRenamed),
   onReset: subscribe(IpcChannel.SessionReset),
   onRoomClosed: subscribe(IpcChannel.RelayRoomClosed),
+  onPairClosed: subscribe(IpcChannel.RelayPairClosed),
   onStatus: subscribe<RelayStatus>(IpcChannel.RelayStatusChanged),
   onError: subscribe(IpcChannel.RelayError),
   // 主进程说一句就走（比如"已新建客户端"），渲染层拿 Toast 显示，不弹模态框。

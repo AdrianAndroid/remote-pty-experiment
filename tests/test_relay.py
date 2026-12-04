@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import sys
@@ -146,11 +147,37 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         ws = self.spawn("/ctl" + query)
         await self.settle()
         if password is not None:
-            # 真实客户端连上就上报自己的密码；password=None 用来模拟老客户端。
-            await self.feed(ws, {"type": "CTL_PASSWORD", "password": password})
+            # 真实客户端连上就上报自己的密码**哈希**（salt = 自己的 client id）。
+            await self.feed(
+                ws,
+                {
+                    "type": "CTL_PASSWORD",
+                    "hash": self.digest(password, cid),
+                    "default": password == relay.DEFAULT_PASSWORD,
+                },
+            )
         return ws
 
-    async def create(self, ctl: FakeWS, sid: str = "s1", token: str = "t1", target: str = "n1") -> None:
+    @staticmethod
+    def digest(password: str, client_id: str) -> str:
+        """客户端侧算的配对口令哈希（salt = 目标/自己的 client id）。"""
+        return hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), client_id.encode("utf-8"), relay.PASSWORD_ROUNDS
+        ).hex()
+
+    async def create(
+        self,
+        ctl: FakeWS,
+        sid: str = "s1",
+        token: str = "t1",
+        target: str = "n1",
+        scope: str = "pair",
+    ) -> None:
+        """新建一条会话。
+
+        scope="pair" = 新客户端：终端属于宿主，但两个人共看同一批（编号按配对统一，
+        关房不销毁）。scope="" = 老客户端：沿用房间/私有桌面那套语义。
+        """
         await self.feed(
             ctl,
             {
@@ -160,6 +187,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                 "cols": 100,
                 "rows": 30,
                 "target": target,
+                "scope": scope or None,
             },
         )
 
@@ -227,6 +255,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
     # ---------------------------------------------------------------- 编号与归属
 
     async def test_session_list_assigns_global_index(self) -> None:
+        """宿主自报的编号是初值；没有归属的会话 relay 也只记账，不发给任何人。"""
         agent = await self.agent("n1")
         ctl = await self.client("c1", host="n1")
         await self.feed(
@@ -239,11 +268,9 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                 ],
             },
         )
-        rows = ctl.last("SESSION_LIST")["sessions"]
-        by_sid = {row["session_id"]: row for row in rows}
-        self.assertEqual(by_sid["s1"]["index"], 5)
-        self.assertEqual(by_sid["s2"]["index"], 6)
-        self.assertEqual(self.relay.seq, 6)
+        self.assertEqual(self.relay.sessions["s1"].index, 5)
+        self.assertEqual(self.relay.sessions["s2"].index, 6)
+        self.assertEqual(ctl.last("SESSION_LIST")["sessions"], [], "无主会话谁都不给")
 
     async def test_session_create_sets_owner_and_forwards(self) -> None:
         agent = await self.agent("n1")
@@ -259,22 +286,29 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
     async def open_room(
         self, a: FakeWS, a_id: str, b: FakeWS, b_id: str, password: str = "admin123"
     ) -> None:
-        """走一遍真实的配对：发起端输密码 → 直接建房（没有对方同意这一步）。"""
-        await self.feed(a, {"type": "ROOM_JOIN", "to": b_id, "password": password})
+        """走一遍真实的配对：发起端按键 → 直接开始通话（没有对方同意这一步）。"""
+        await self.feed(
+            a, {"type": "ROOM_JOIN", "to": b_id, "hash": self.digest(password, b_id)}
+        )
         await self.settle()
 
-    async def test_create_inside_room_belongs_to_room(self) -> None:
-        """房间里开的终端属于房间，不属于某张桌面 —— 两边都看得见，房间外看不到。"""
+    async def test_create_inside_room_belongs_to_host(self) -> None:
+        """房间只是「通话态」：终端归宿主，不挂房间；配着对的两个人共看同一批。
+
+        relay 不存"这条终端属于哪段配对"——可见性按 owner 现在和谁配着算。
+        """
         await self.agent("n1")
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
         await self.open_room(a, "c1", b, "c2")
         await self.create(a, sid="s9", token="t9")
 
+        pair_id = self.relay.pair_id_of("c1", "c2")
         session = self.relay.sessions["s9"]
-        self.assertEqual(session.room, self.relay.clients["c1"].room)
-        self.assertEqual(session.owner, "", "房间里的终端不该同时挂在某张桌面下")
-        self.assertIn("s9", self.relay.rooms[session.room].sessions)
+        self.assertEqual(self.relay.clients["c1"].pair, pair_id)
+        self.assertEqual(session.pair, pair_id, "终端挂在配对号下")
+        self.assertEqual(session.owner, "c1", "归属只记谁开的")
+        self.assertTrue(self.relay._session_visible("c2", session), "配着对就互看得到")
 
     async def test_room_open_pushes_lists_to_both_members(self) -> None:
         """开房就把房间里的终端推给两个人。
@@ -308,32 +342,31 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         rows = again.last("SESSION_LIST")["sessions"]
         self.assertEqual([row["session_id"] for row in rows], ["s1"])
 
-    async def test_room_numbering_starts_at_one(self) -> None:
-        """编号按可见域各数各的：新配对从 1 开始，不接着私有桌面往下数。"""
+    async def test_pair_numbering_continues_from_private(self) -> None:
+        """配对之后编号接着往下数：同一个终端在两端显示成一个号，不会重复。"""
         await self.agent("n1")
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
-        # 私有桌面先开两个，占掉 1、2
-        await self.create(a, sid="p1", token="tp1")
-        await self.create(a, sid="p2", token="tp2")
+        # 配对之前先开两个（私有桌面 1、2）
+        await self.create(a, sid="p1", token="tp1", scope="")
+        await self.create(a, sid="p2", token="tp2", scope="")
         self.assertEqual(self.relay.sessions["p1"].index, 1)
         self.assertEqual(self.relay.sessions["p2"].index, 2)
 
         await self.open_room(a, "c1", b, "c2")
         await self.create(a, sid="r1", token="t1")
-        await self.create(a, sid="r2", token="t2")
-        self.assertEqual(self.relay.sessions["r1"].index, 1, "房间自己的编号从 1 开始")
-        self.assertEqual(self.relay.sessions["r2"].index, 2)
+        self.assertEqual(self.relay.sessions["r1"].index, 3, "配对作用域接着已有的号往下数")
+        self.assertEqual(self.relay.sessions["p1"].index, 1, "配对不改已有终端的编号")
 
-    async def test_room_sessions_are_shared_by_both_sides(self) -> None:
-        """房间里开的终端一律双方共享：两端列表与顺序完全一致，private 字段被忽略。"""
+    async def test_pair_sessions_are_shared_by_both_sides(self) -> None:
+        """配对期间开的终端一律双方共享：两端列表与顺序完全一致，private 字段被忽略。"""
         agent = await self.agent("n1")
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
         await self.open_room(a, "c1", b, "c2")
 
         await self.create(a, sid="r1", token="t1")
-        # 老客户端还会带 private：新语义下一律忽略，仍然进房间。
+        # 老客户端还会带 private：新语义下一律忽略，仍然进配对域。
         await self.feed(
             a,
             {
@@ -344,15 +377,15 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                 "rows": 30,
                 "target": "n1",
                 "private": True,
+                "scope": "pair",
             },
         )
 
-        room_id = self.relay.clients["c1"].room
         for sid in ("r1", "r2"):
             session = self.relay.sessions[sid]
-            self.assertEqual(session.room, room_id, f"{sid} 应该进房间，不再有私有终端")
-            self.assertEqual(session.owner, "", "房间会话不挂个人归属")
-            self.assertIn(sid, self.relay.rooms[room_id].sessions)
+            self.assertEqual(session.owner, "c1", "归属只记谁开的")
+            self.assertEqual(session.pair, self.relay.pair_id_of("c1", "c2"))
+            self.assertTrue(self.relay._session_visible("c2", session))
 
         await self.feed(
             agent,
@@ -368,85 +401,96 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         rows_b = [r["session_id"] for r in b.last("SESSION_LIST")["sessions"]]
         self.assertEqual(rows_a, ["r1", "r2"], "我这侧的列表")
         self.assertEqual(rows_b, ["r1", "r2"], "对面必须拿到同一份列表、同一个顺序")
-        self.assertEqual(self.relay.sessions["r2"].index, 2, "房间编号连续")
+        self.assertEqual(self.relay.sessions["r2"].index, 2, "配对编号连续")
 
-    async def test_room_open_does_not_pull_private_sessions(self) -> None:
-        """点进对方机器只看到那台机器：建房不搬私有终端，对面一行都不该冒出来。"""
-        agent = await self.agent("n1")
+    async def test_pair_open_makes_existing_terminals_visible(self) -> None:
+        """配完对，对面原来开着的终端立刻可见 —— 不用"搬"，也不改归属。
+
+        用户要的是「这两个客户端的所有终端」，不是"从这次配对开始才算"。
+        """
+        await self.agent("n1")
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
-        await self.create(a, sid="s1", token="t1")
+        await self.create(a, sid="s1", token="t1", scope="")
         await self.feed(
-            agent,
-            {
-                "type": "SESSION_LIST",
-                "sessions": [
-                    {"session_id": "s1", "data_token": "t1", "cols": 80, "rows": 24, "index": 1}
-                ],
-            },
+            self.relay.nodes["n1"].ws,
+            {"type": "SESSION_LIST", "sessions": [{"session_id": "s1", "data_token": "t1"}]},
         )
-        # 建房之前，c1 的终端 c2 一行都看不到
+        # 配对之前，c2 一行都看不到
         self.assertEqual(b.last("SESSION_LIST")["sessions"], [])
 
         await self.open_room(a, "c1", b, "c2")
 
         session = self.relay.sessions["s1"]
-        room_id = self.relay.clients["c1"].room
-        self.assertEqual(session.room, "", "私有终端不该被搬进房间")
-        self.assertEqual(session.owner, "c1")
-        self.assertNotIn("s1", self.relay.rooms[room_id].borrowed)
-        self.assertEqual(
-            b.last("SESSION_LIST")["sessions"], [], "对面不该看到别人机器上的私有终端"
-        )
-        self.assertEqual(
-            [row["session_id"] for row in a.last("SESSION_LIST")["sessions"]],
-            ["s1"],
-            "自己本机原来的终端照旧还在自己桌面上",
-        )
+        self.assertEqual(session.owner, "c1", "配对不改归属")
+        self.assertIn("s1", [row["session_id"] for row in b.last("SESSION_LIST")["sessions"]])
 
-    async def test_room_close_leaves_outside_private_sessions_alone(self) -> None:
-        """散场只管房间自己的终端：建房之前就在跑的私有终端从头到尾不受影响。"""
-        agent = await self.agent("n1")
-        a = await self.client("c1", host="n1")
-        b = await self.client("c2", host="n1")
-        await self.create(a, sid="s1", token="t1")
-        await self.feed(
-            agent,
-            {
-                "type": "SESSION_LIST",
-                "sessions": [
-                    {"session_id": "s1", "data_token": "t1", "cols": 80, "rows": 24, "index": 1}
-                ],
-            },
-        )
-        await self.open_room(a, "c1", b, "c2")
-        agent.sent.clear()
-
-        await self.feed(a, {"type": "ROOM_LEAVE"})
-        await self.settle()
-
-        self.assertEqual(agent.of_type("SESSION_CLOSE"), [], "房间外的终端不该被关房杀掉")
-        session = self.relay.sessions["s1"]
-        self.assertEqual(session.room, "")
-        self.assertEqual(session.owner, "c1")
-        self.assertEqual([row["session_id"] for row in a.last("SESSION_LIST")["sessions"]], ["s1"])
-        self.assertEqual([row["session_id"] for row in b.last("SESSION_LIST")["sessions"]], [])
-
-    async def test_room_close_kills_sessions_created_inside(self) -> None:
-        """房间里现开的终端属于房间：房间关了就没有合法观看者，跟着一起销毁。"""
+    async def test_room_close_does_not_kill_pair_sessions(self) -> None:
+        """关房不杀配对域的终端：关系还在，两台桌面都该继续看到它。"""
         agent = await self.agent("n1")
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
         await self.open_room(a, "c1", b, "c2")
         await self.create(a, sid="s9", token="t9")
+        await self.feed(
+            agent, {"type": "SESSION_LIST", "sessions": [{"session_id": "s9", "data_token": "t9"}]}
+        )
         agent.sent.clear()
 
         await self.feed(b, {"type": "ROOM_LEAVE"})
         await self.settle()
 
-        closes = agent.of_type("SESSION_CLOSE")
-        self.assertEqual([e["session_id"] for e in closes], ["s9"])
-        self.assertNotIn("s9", self.relay.sessions)
+        self.assertEqual(agent.of_type("SESSION_CLOSE"), [], "关房不该杀任何终端")
+        self.assertEqual(self.relay.clients["c1"].pair, self.relay.pair_id_of("c1", "c2"), "关房不清配对")
+        for who in (a, b):
+            self.assertEqual(
+                [row["session_id"] for row in who.last("SESSION_LIST")["sessions"]], ["s9"]
+            )
+
+    async def test_unpair_retires_sessions_under_that_pair(self) -> None:
+        """配对号是终端的父键：父键没了，挂在上面的终端记录作废、PTY 关掉。
+
+        「找不到就视为没有记录」—— 不是偷偷留成无主，也不是变成别人的私有终端。
+        """
+        agent = await self.agent("n1")
+        a = await self.client("c1", host="n1")
+        b = await self.client("c2", host="n1")
+        await self.open_room(a, "c1", b, "c2")
+        await self.create(a, sid="s9", token="t9")
+        await self.feed(
+            agent, {"type": "SESSION_LIST", "sessions": [{"session_id": "s9", "data_token": "t9"}]}
+        )
+        pair_id = self.relay.pair_id_of("c1", "c2")
+        self.assertEqual(self.relay.sessions["s9"].pair, pair_id)
+        agent.sent.clear()
+
+        await self.feed(b, {"type": "PAIR_UNPAIR", "pair": pair_id})
+        await self.settle()
+
+        self.assertNotIn("s9", self.relay.sessions, "父键作废，记录一起作废")
+        self.assertEqual(
+            [e["session_id"] for e in agent.of_type("SESSION_CLOSE")],
+            ["s9"],
+            "宿主上的 PTY 也要收掉，不能留孤儿进程",
+        )
+        self.assertEqual(self.relay.pairs, {})
+        self.assertEqual(self.relay.clients["c1"].pair, "")
+        self.assertEqual(self.relay.clients["c2"].pair, "")
+        self.assertEqual(a.last("PAIR_CLOSED")["by"], "c2")
+        self.assertEqual(a.last("SESSION_LIST")["sessions"], [])
+        self.assertEqual(b.last("SESSION_LIST")["sessions"], [])
+
+    async def test_unpair_by_outsider_is_rejected(self) -> None:
+        await self.agent("n1")
+        a = await self.client("c1", host="n1")
+        b = await self.client("c2", host="n1")
+        c = await self.client("c3", host="n1")
+        await self.open_room(a, "c1", b, "c2")
+        pair_id = self.relay.pair_id_of("c1", "c2")
+
+        await self.feed(c, {"type": "PAIR_UNPAIR", "pair": pair_id})
+        self.assertEqual(c.last("ERROR")["code"], "no_pair")
+        self.assertIn(pair_id, self.relay.pairs)
 
     # ---------------------------------------------------------------- 尺寸仲裁
 
@@ -550,6 +594,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
     async def test_session_close_drops_from_cache(self) -> None:
         agent = await self.agent("n1")
         ctl = await self.client("c1", host="n1")
+        await self.create(ctl, sid="s1", token="t1", scope="")
         await self.feed(
             agent,
             {"type": "SESSION_LIST", "sessions": [{"session_id": "s1", "data_token": "t1"}]},
@@ -568,9 +613,9 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         b = await self.client("c2", "mbp-bbbb", "n1")
         c = await self.client("c3", "other-cccc", "n1")
 
-        # 单向配对已经下线：老客户端会收到一句明确的错误，而不是悄悄塞进别人桌面
+        # 单向配对已经下线：老信令不再有专门解释，统一回 bad_type
         await self.feed(a, {"type": "CTL_PAIR", "client": "c2", "node": "n1"})
-        self.assertEqual(a.last("ERROR")["code"], "pair_removed")
+        self.assertEqual(a.last("ERROR")["code"], "bad_type")
 
         await self.open_room(a, "c1", b, "c2")
         self.assertEqual(a.last("ROOM_OPEN")["peer"]["client"], "c2")
@@ -580,7 +625,6 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         card = [x for x in c.last("CLIENTS")["clients"] if x["client"] == "c1"][0]
         self.assertTrue(card["busy"])
         self.assertNotIn("to", card)
-        self.assertEqual(c.last("CLIENTS")["pairs"], [])
 
         # 房间里的终端：两个人都在列表里看得见，第三方一行都收不到
         await self.create(a, sid="s1", token="t1")
@@ -592,7 +636,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c.last("SESSION_LIST")["sessions"], [])
 
     async def test_room_closes_for_both_when_one_leaves(self) -> None:
-        """一方离开：另一方立刻收到 ROOM_CLOSED，两人一起回列表，终端销毁。"""
+        """一方离开：另一方立刻收到 ROOM_CLOSED，两人一起回列表；配对与终端都还在。"""
         agent = await self.agent("n1")
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
@@ -601,11 +645,13 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         agent.sent.clear()
 
         await self.feed(b, {"type": "ROOM_LEAVE"})
+        pid = self.relay.pair_id_of("c1", "c2")
         self.assertEqual(a.last("ROOM_CLOSED")["reason"], "left")
-        self.assertEqual(self.relay.rooms, {})
+        self.assertFalse(self.relay.pairs[pid].active, "通话结束，配对还在")
         self.assertEqual(self.relay.clients["c1"].room, "")
-        self.assertNotIn("s1", self.relay.sessions)
-        self.assertEqual(agent.last("SESSION_CLOSE")["session_id"], "s1")
+        self.assertIn("s1", self.relay.sessions, "终端属于宿主，不随通话销毁")
+        self.assertEqual(agent.of_type("SESSION_CLOSE"), [], "关房不该杀任何终端")
+        self.assertTrue(self.relay._session_visible("c2", self.relay.sessions["s1"]))
 
     async def test_room_grace_allows_reconnect(self) -> None:
         """断网重连：宽限期内回来，房间继续，对方收到 ROOM_PEER_BACK。"""
@@ -617,11 +663,11 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         b.end()
         await self.settle()
         self.assertEqual(a.last("ROOM_PEER_GONE")["room"], self.relay.clients["c1"].room)
-        self.assertEqual(self.relay.rooms[self.relay.clients["c1"].room].state, "half")
+        self.assertEqual(self.relay.pairs[self.relay.clients["c1"].room].state, "half")
 
         again = await self.client("c2", host="n1")
         await self.settle()
-        room = self.relay.rooms[self.relay.clients["c1"].room]
+        room = self.relay.pairs[self.relay.clients["c1"].room]
         self.assertEqual(room.state, "open")
         self.assertIsNotNone(a.last("ROOM_PEER_BACK"))
         # 回来的这一端也要收到 ROOM_OPEN，否则它的界面会停在列表上
@@ -707,14 +753,16 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         """
         await self.agent("n1")
         c1 = await self.client("c1", host="n1")
-        c2 = await self.client("c2", host="n1")
+        await self.client("c2", host="n1")
         self.relay.clients["c2"].room = "r9999"  # 幽灵指针
 
         busy = {row["client"]: row["busy"] for row in self.relay.clients_summary()}
         self.assertFalse(busy["c2"], "房间不存在就不该显示通话中")
 
-        await self.feed(c1, {"type": "ROOM_JOIN", "to": "c2", "password": "admin123"})
-        self.assertIsNotNone(c1.last("ROOM_OPEN"), "失效指针不该挡住新建房")
+        await self.feed(
+            c1, {"type": "ROOM_JOIN", "to": "c2", "hash": self.digest("admin123", "c2")}
+        )
+        self.assertIsNotNone(c1.last("ROOM_OPEN"), "失效指针不该挡住新建通话")
         self.assertEqual(self.relay.clients["c2"].room, self.relay.clients["c1"].room)
 
     async def test_room_sweep_closes_orphan_room(self) -> None:
@@ -730,9 +778,10 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             self.relay.clients.pop("c2", None)
 
             await self.relay._room_sweep_once()
-            self.assertEqual(self.relay.rooms[room_id].state, "half", "没人认领先转宽限")
+            self.assertEqual(self.relay.pairs[room_id].state, "half", "没人先转宽限")
             await asyncio.sleep(0.12)
-            self.assertNotIn(room_id, self.relay.rooms, "宽限过了就关房，不留幽灵")
+            self.assertFalse(self.relay.pairs.get(room_id).active, "宽限过了就结束通话")
+            self.assertIsNotNone(self.relay.pairs.get(room_id), "配对关系本身还在")
         finally:
             relay.ROOM_GRACE_SECONDS = 30.0
 
@@ -741,7 +790,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
         await self.open_room(a, "c1", b, "c2")
-        room = self.relay.rooms[self.relay.clients["c1"].room]
+        room = self.relay.pairs[self.relay.clients["c1"].room]
         self.relay.clients.pop("c2", None)  # 对端没了但房间还开着
 
         await self.relay._room_sweep_once()
@@ -761,7 +810,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             b.end()
             await asyncio.sleep(0.12)
             self.assertEqual(a.last("ROOM_CLOSED")["reason"], "peer_timeout")
-            self.assertEqual(self.relay.rooms, {})
+            self.assertFalse(any(p.active for p in self.relay.pairs.values()))
         finally:
             relay.ROOM_GRACE_SECONDS = 30.0
 
@@ -775,9 +824,9 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(a.last("ROOM_OPEN"))
         self.assertIsNotNone(b.last("ROOM_OPEN"), "被连的那一端也应当直接进房间")
-        self.assertEqual(len(self.relay.rooms), 1)
-        room = next(iter(self.relay.rooms.values()))
-        self.assertEqual(sorted(room.members), ["c1", "c2"])
+        active = [p for p in self.relay.pairs.values() if p.active]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0].members, ["c1", "c2"])
 
     async def test_wrong_password_opens_nothing(self) -> None:
         """密码错：只有发起端收到 bad_password，另一端什么都不知道、也没房间。"""
@@ -788,7 +837,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(a, {"type": "ROOM_JOIN", "to": "c2", "password": "nope-nope"})
 
         self.assertEqual(a.last("ERROR")["code"], "bad_password")
-        self.assertEqual(self.relay.rooms, {})
+        self.assertEqual(self.relay.pairs, {})
         self.assertIsNone(b.last("ROOM_OPEN"))
         self.assertIsNone(b.last("ROOM_JOINED"), "错误的尝试不该惊动对方")
 
@@ -806,7 +855,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
 
         await self.feed(a, {"type": "ROOM_JOIN", "to": "c3", "password": "admin123"})
         self.assertEqual(a.last("ERROR")["code"], "busy")
-        self.assertEqual(len(self.relay.rooms), 1)
+        self.assertEqual(sum(1 for p in self.relay.pairs.values() if p.active), 1)
 
     async def test_client_without_password_cannot_be_joined(self) -> None:
         """老客户端没上报密码：谁也没法匹配进来，回 no_password。"""
@@ -816,7 +865,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
 
         await self.feed(a, {"type": "ROOM_JOIN", "to": "c2", "password": "admin123"})
         self.assertEqual(a.last("ERROR")["code"], "no_password")
-        self.assertEqual(self.relay.rooms, {})
+        self.assertEqual(self.relay.pairs, {})
 
     async def test_password_is_hashed_and_default_is_flagged(self) -> None:
         """relay 只存哈希；还在用 admin123 的客户端要被打上标记。"""
@@ -839,29 +888,39 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         await self.agent("n1")
         a = await self.client("c1", host="n1")
         b = await self.client("c2", host="n1")
-        await self.feed(b, {"type": "CTL_PASSWORD", "password": "new-pass-9"})
+        await self.feed(
+            b,
+            {
+                "type": "CTL_PASSWORD",
+                "hash": self.digest("new-pass-9", "c2"),
+                "default": False,
+            },
+        )
         self.assertEqual(b.last("PASSWORD_SET")["default"], False)
 
-        await self.feed(a, {"type": "ROOM_JOIN", "to": "c2", "password": "admin123"})
+        await self.feed(
+            a, {"type": "ROOM_JOIN", "to": "c2", "hash": self.digest("admin123", "c2")}
+        )
         self.assertEqual(a.last("ERROR")["code"], "bad_password")
         await self.open_room(a, "c1", b, "c2", password="new-pass-9")
-        self.assertEqual(len(self.relay.rooms), 1)
+        self.assertEqual(sum(1 for p in self.relay.pairs.values() if p.active), 1)
 
-    async def test_short_password_rejected(self) -> None:
+    async def test_bad_password_hash_rejected(self) -> None:
+        """relay 只接受客户端算好的 64 位 hex 哈希；明文/缺字段一律拒。"""
         await self.agent("n1")
         a = await self.client("c1", host="n1", password=None)
         await self.feed(a, {"type": "CTL_PASSWORD", "password": "123"})
-        self.assertEqual(a.last("ERROR")["code"], "password_short")
+        self.assertEqual(a.last("ERROR")["code"], "password_bad_hash")
         self.assertFalse(self.relay.clients["c1"].pw_hash)
 
-    async def test_old_invite_signal_is_rejected(self) -> None:
-        """老客户端发邀请：不能悄悄退回旧行为，要明确让它升级。"""
+    async def test_old_invite_signal_is_dropped(self) -> None:
+        """老信令一律 bad_type：不再有专门解释，也不会悄悄退回旧行为。"""
         await self.agent("n1")
         a = await self.client("c1", host="n1")
         await self.client("c2", host="n1")
         await self.feed(a, {"type": "ROOM_INVITE", "to": "c2"})
-        self.assertEqual(a.last("ERROR")["code"], "invite_removed")
-        self.assertEqual(self.relay.rooms, {})
+        self.assertEqual(a.last("ERROR")["code"], "bad_type")
+        self.assertEqual(self.relay.pairs, {})
 
     async def test_one_client_leaving_does_not_touch_another(self) -> None:
         await self.agent("n1")
@@ -904,10 +963,43 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         reborn = relay.Relay(TOKEN)
         self.assertEqual(reborn.sessions["s1"].owner, "c1")
         self.assertEqual(reborn.sessions["s1"].index, 1)
-        self.assertEqual(reborn.default_claimant, "c1")
-        self.assertEqual(reborn.seq, 1)
-        # 新会话不会和老会话撞号
-        self.assertEqual(reborn.next_index(), 2)
+        # 新会话不会和老会话撞号：兜底 max+1
+        self.assertEqual(reborn._next_index(reborn.sessions["s1"]), 2)
+
+    async def test_pair_state_survives_restart(self) -> None:
+        """配对关系与配对域终端要活过 relay 重启：重启一次不能让人重新认路。"""
+        await self.agent("n1")
+        a = await self.client("c1", host="n1")
+        b = await self.client("c2", host="n1")
+        await self.open_room(a, "c1", b, "c2")
+        await self.create(a, sid="s1", token="t1")
+        pair_id = self.relay.pair_id_of("c1", "c2")
+
+        reborn = relay.Relay(TOKEN)
+        self.assertIn(pair_id, reborn.pairs)
+        self.assertEqual(reborn.pairs[pair_id].members, ["c1", "c2"])
+        session = reborn.sessions["s1"]
+        self.assertEqual(session.owner, "c1", "终端归属也落盘（只是不挂配对）")
+        # 重连的客户端要能从 self.pairs 重新挂上配对，否则新开的终端会变成私有域。
+        self.assertEqual(reborn.pair_of_client("c1"), pair_id)
+        self.assertEqual(reborn._session_visible("c2", session), True)
+
+    async def test_pair_session_is_pruned_after_two_missing_lists(self) -> None:
+        """宿主不再报的配对终端要摘掉；只缺席一次不算（重连可能只报半份）。"""
+        agent = await self.agent("n1")
+        a = await self.client("c1", host="n1")
+        b = await self.client("c2", host="n1")
+        await self.open_room(a, "c1", b, "c2")
+        await self.create(a, sid="s1", token="t1")
+        await self.feed(
+            agent, {"type": "SESSION_LIST", "sessions": [{"session_id": "s1", "data_token": "t1"}]}
+        )
+
+        await self.feed(agent, {"type": "SESSION_LIST", "sessions": []})
+        self.assertIn("s1", self.relay.sessions, "只缺席一次先别急着摘")
+
+        await self.feed(agent, {"type": "SESSION_LIST", "sessions": []})
+        self.assertNotIn("s1", self.relay.sessions, "两次都不报 = 宿主上真没了")
 
     async def test_owner_on_another_machine_is_not_visible(self) -> None:
         """历史脏数据：A 机器的客户端名下有 B 机器的终端 —— 不能发给它。"""
@@ -925,8 +1017,8 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             ctl.last("SESSION_LIST")["sessions"], [], "别人机器上的终端不该出现在我的桌面"
         )
 
-    async def test_orphan_on_another_machine_is_not_claimed(self) -> None:
-        """别的机器上的无主终端不能被认领成我的 —— 跨机器串台的口子。"""
+    async def test_orphan_on_another_machine_is_not_visible(self) -> None:
+        """无主终端不归任何人：不为它编造主人，也不发给别的机器。"""
         other = await self.agent("n1")
         await self.agent("n2")
         ctl = await self.client("c1", host="n2", primary=True)
@@ -934,21 +1026,20 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             other,
             {"type": "SESSION_LIST", "sessions": [{"session_id": "alien", "data_token": "ta"}]},
         )
-        self.assertEqual(self.relay.sessions["alien"].owner, "", "不在我宿主上的不归我")
-        self.assertFalse(self.relay.sessions["alien"].claimed)
-        self.assertEqual(ctl.last("SESSION_LIST")["sessions"], [], "这台机器上的终端不该发给我")
+        self.assertEqual(self.relay.sessions["alien"].owner, "", "没有主人就是没有")
+        self.assertFalse(self.relay._session_visible("c1", self.relay.sessions["alien"]))
+        self.assertEqual(ctl.last("SESSION_LIST")["sessions"], [])
 
-    async def test_orphan_session_claimed_by_primary(self) -> None:
+    async def test_orphan_session_is_not_adopted(self) -> None:
+        """无主会话不再被"主窗口认领"收编 —— 归属只来自创建端。"""
         agent = await self.agent("n1")
         ctl = await self.client("c1", host="n1", primary=True)
-        # 归属机制上线前留下的会话：relay 表里没有它
         await self.feed(
             agent,
             {"type": "SESSION_LIST", "sessions": [{"session_id": "old", "data_token": "t0"}]},
         )
-        self.assertEqual(self.relay.sessions["old"].owner, "c1")
-        self.assertTrue(self.relay.sessions["old"].claimed)
-        self.assertEqual(ctl.last("SESSION_LIST")["sessions"][0]["owner"], "c1")
+        self.assertEqual(self.relay.sessions["old"].owner, "")
+        self.assertEqual(ctl.last("SESSION_LIST")["sessions"], [])
 
     # ---------------------------------------------------------------- HTTP / 版本兼容
 
@@ -1059,33 +1150,36 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             ids = [row.get("session_id") for row in (event.get("sessions") or [])]
             self.assertNotIn("secret", ids)
 
-    async def test_room_session_is_never_claimed_as_private(self) -> None:
-        """房间里的会话不能被"无主认领"逻辑收编成某个人的私有终端。
-
-        `decorate_sessions` 会把没有 owner 的会话认给默认认领者，而房间里的会话
-        恰好 owner 是空的（可见性由 room 决定）。漏了这一条，小黑屋的终端会被写到
-        某张桌面上 —— 状态看不出问题，界面上却直接暴露了。
-        """
+    async def test_decorated_rows_carry_pair_and_keep_owner(self) -> None:
+        """列表行要带 pair（客户端靠它分桶），owner 不能被"无主认领"改掉。"""
         await self.agent("n1")
         a = await self.client("c1", host="n1", primary=True)
         b = await self.client("c2", host="n1")
         await self.open_room(a, "c1", b, "c2")
         await self.create(a, sid="secret", token="t9")
+        await self.feed(
+            self.relay.nodes["n1"].ws,
+            {"type": "SESSION_LIST", "sessions": [{"session_id": "secret", "data_token": "t9"}]},
+        )
 
-        self.assertEqual(self.relay.sessions["secret"].owner, "")
-        self.relay.decorate_sessions(
+        self.assertEqual(self.relay.sessions["secret"].owner, "c1")
+        rows = self.relay.decorate_sessions(
             {"type": "SESSION_LIST", "sessions": [{"session_id": "secret"}]}
-        )
-        self.assertEqual(
-            self.relay.sessions["secret"].owner,
-            "",
-            "房间里的会话被认领成了私有终端 —— 这就是泄露",
-        )
+        )["sessions"]
+        self.assertEqual(rows[0]["owner"], "c1")
+        self.assertEqual(rows[0]["pair"], self.relay.pair_id_of("c1", "c2"))
+        self.assertEqual(self.relay.sessions["secret"].owner, "c1", "归属不该被认领改掉")
 
-    async def test_room_close_shuts_down_data_channel(self) -> None:
-        """关房时数据面要一起收尾：viewer 被关掉，通道被摘掉。
+        # 第三方（哪怕也是主窗口）连上看不到它。
+        other = await self.client("c3", host="n1", primary=True)
+        for event in other.of_type("SESSION_LIST"):
+            ids = [row.get("session_id") for row in (event.get("sessions") or [])]
+            self.assertNotIn("secret", ids)
 
-        不收的话，用户看到的是一块冻在最后一帧的黑屏，还以为终端活着。
+    async def test_room_close_keeps_data_channel_open(self) -> None:
+        """关房不掐数据通道：终端的画面要继续活着，用户回桌面还能接着看。
+
+        配对域的终端不随房间销毁，通道跟着终端走；只有「解除配对」才把对方请出去。
         """
         agent = await self.agent("n1")
         a = await self.client("c1", host="n1")
@@ -1097,7 +1191,12 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         await self.answer_snapshots(agent)
 
         await self.feed(a, {"type": "ROOM_LEAVE"})
-        self.assertNotIn("t1", self.relay.channels)
+        self.assertIn("t1", self.relay.channels, "关房不该摘通道")
+        self.assertIsNone(viewer.closed, "关房不该把 viewer 踢掉")
+
+        # 解除配对才收尾：对方的数据通道立刻断开。
+        await self.feed(a, {"type": "PAIR_UNPAIR"})
+        await self.settle()
         self.assertEqual(viewer.closed[0], 4008)
 
     async def test_slow_viewer_is_dropped_not_buffered_forever(self) -> None:

@@ -25,6 +25,11 @@ export const IpcChannel = {
   /** 渲染 -> 主：房间。输密码直接配对 / 主动离开 */
   RoomJoin: 'room:join',
   RoomLeave: 'room:leave',
+  /** 渲染 -> 主：进入 / 离开「配对桌面」（不进通话也能看配对终端） */
+  PairOpen: 'pair:open',
+  PairClose: 'pair:close',
+  /** 渲染 -> 主：解除配对（终端各回创建者桌面） */
+  PairUnpair: 'pair:unpair',
   /** 渲染 -> 主：查 / 改自己的通话密码 */
   PasswordInfo: 'auth:password-info',
   PasswordSet: 'auth:set-password',
@@ -71,6 +76,8 @@ export const IpcChannel = {
   RelayStatusChanged: 'relay:status-changed',
   /** 主 -> 渲染：房间关了（对方离开 / 宽限超时） */
   RelayRoomClosed: 'relay:room-closed',
+  /** 主 -> 渲染：配对被解除（自己或对方点的） */
+  RelayPairClosed: 'relay:pair-closed',
   RelayError: 'relay:error',
   /** 主 -> 渲染：菜单命令 */
   MenuCommand: 'menu:command',
@@ -142,6 +149,8 @@ export interface ClientInfo {
   password?: boolean
   /** 它还在用默认密码 admin123：卡片上要标出来（不泄露密码本身） */
   password_default?: boolean
+  /** 它已经和某个人配着对（谁不告诉第三方，小黑屋不挂牌子） */
+  paired?: boolean
 }
 
 /** 一对一房间里的对方。只有「名字 + 宿主」，没有更多 —— 房间里的事不外泄。 */
@@ -162,6 +171,21 @@ export interface RoomView {
   grace?: number
   /** 是不是我发起的邀请 */
   initiator: boolean
+  /** 这段关系的配对 id：房间散了终端还在它上面 */
+  pairId?: string
+}
+
+/**
+ * 一段持久配对。
+ *
+ * 和房间的区别：房间是"现在在通话"，配对是"这两个人是搭子"。房间可以反复开合，
+ * 配对一直存在；配对期间开的终端挂在它上面，关房不销毁，两边桌面长期可见。
+ */
+export interface PairView {
+  id: string
+  peer: RoomPeer
+  /** 对方现在是否在线：离线时配对桌面照样能进（看得到自己这边的终端） */
+  peerOnline?: boolean
 }
 
 /** 自己的通话密码。明文只在客户端本地，界面要能看见/修改它。 */
@@ -196,6 +220,10 @@ export interface RelayStatus {
   clients?: ClientInfo[]
   /** 当前所在的房间；null = 停在列表（S2） */
   room?: RoomView | null
+  /** 我和谁的持久配对（没有就 null）：配对桌面靠它分桶，对方离线也在 */
+  pair?: PairView | null
+  /** 现在是不是停在「配对桌面」（不进通话也能看配对终端） */
+  pairOpen?: boolean
   /** 自己还在用默认密码 admin123 */
   passwordIsDefault?: boolean
   message?: string
@@ -263,6 +291,8 @@ export interface SessionAdoptedPayload {
   owner?: string
   /** 用户起的名字（空 = 没改过） */
   title?: string
+  /** 配对 id：非空 = 拥有它的人现在配着对（配对桌面靠它分桶） */
+  pair?: string
 }
 
 export interface SessionRenamedPayload {
@@ -304,8 +334,13 @@ export interface RptyBridge {
 
   /** 输密码直接配对：对了立刻建房，没有「对方同意」这一步 */
   joinRoom(clientId: string, password: string): Promise<JoinResult>
-  /** 主动离开房间：两个人一起回列表 */
+  /** 主动离开房间：两个人一起回列表（配对与配对终端都还在） */
   leaveRoom(): Promise<void>
+  /** 进 / 出「配对桌面」：不进通话也能看到这段配对下的终端 */
+  openPair(): Promise<boolean>
+  closePair(): Promise<void>
+  /** 解除配对：终端各回创建者的私有桌面 */
+  unpair(): Promise<JoinResult>
   /** 读 / 改自己的通话密码（别人连进来要过的门） */
   getPasswordInfo(): Promise<PasswordInfo>
   setPassword(password: string): Promise<JoinResult>
@@ -345,6 +380,8 @@ export interface RptyBridge {
   onRoomClosed(
     handler: (payload: { reason: string; peerName: string; byMe?: boolean }) => void
   ): () => void
+  /** 配对被解除（自己或对方点的）：配对桌面要关掉，终端各回各家 */
+  onPairClosed(handler: (payload: { pair: string; byMe: boolean }) => void): () => void
   onError(handler: (payload: RelayErrorPayload) => void): () => void
   /** 主进程的一句提示：渲染层用 Toast 显示，不打断操作 */
   onNotice(handler: (text: string) => void): () => void

@@ -11,12 +11,26 @@
  * 所以界面上必须显性提示「你还在用默认密码」。
  */
 
+import { pbkdf2Sync } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
 
 export const DEFAULT_PASSWORD = 'admin123'
 export const PASSWORD_MIN = 6
+/** 迭代次数：故意慢，所以放在客户端算，relay 只做定长比较。 */
+export const PASSWORD_ROUNDS = 120_000
+
+/**
+ * 配对口令的哈希：盐是**对方**的 client id。
+ *
+ * 为什么盐不是自己：进来的人只知道「我要进 c2」，他得用 c2 的 id 算，
+ * 才和 c2 上报给 relay 的那份对得上。所以本机上报自己的哈希用 `(我的密码, 我的 id)`，
+ * 去连别人用 `(我输的密码, 对方 id)`。
+ */
+export function passwordDigest(password: string, clientId: string): string {
+  return pbkdf2Sync(password, clientId, PASSWORD_ROUNDS, 32, 'sha256').toString('hex')
+}
 
 function passwordFile(): string {
   return join(app.getPath('userData'), 'client-password')

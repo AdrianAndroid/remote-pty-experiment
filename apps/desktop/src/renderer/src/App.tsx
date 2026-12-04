@@ -52,8 +52,8 @@ const JOIN_ERROR_CODES = new Set([
  * 拿它当身份的话重连之后标题、顺序、选中全部丢失。
  * 按 userData 隔离，所以「换一个客户端」天然是干净标签列。
  *
- * 只存「我的终端」这一屏：房间里的终端跟着房间一起销毁，存了下次也接不回来，
- * 反而会在列表上留下一串点不开的死标签。
+ * 按「可见域」分桶：`mine` = 自己的私有桌面，`pair:<pairId>` = 这段配对下的桌面。
+ * 配对域的终端关房/关客户端都不销毁，所以它们也必须持久化 —— 下次打开还在原位。
  */
 interface StoredTab {
   sessionId: string
@@ -68,18 +68,35 @@ interface StoredDevice {
 
 type TabStore = Record<string, StoredDevice>
 
-const TAB_STORE_KEY = 'rpty.tabs.v2'
+const TAB_STORE_KEY = 'rpty.tabs.v3'
+/** v2 只有这一桶：老数据原样搬进 v3 的 mine。 */
+const LEGACY_TAB_STORE_KEY = 'rpty.tabs.v2'
 const MINE_KEY = 'mine'
 
 function readTabStore(): TabStore {
   try {
     const raw = localStorage.getItem(TAB_STORE_KEY)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw) as TabStore
-    return parsed && typeof parsed === 'object' ? parsed : {}
+    if (raw) {
+      const parsed = JSON.parse(raw) as TabStore
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    }
+    const legacy = localStorage.getItem(LEGACY_TAB_STORE_KEY)
+    if (!legacy) return {}
+    const parsed = JSON.parse(legacy) as TabStore
+    if (!parsed || typeof parsed !== 'object') return {}
+    // v2 的键就是 mine（只存过自己桌面）。
+    const migrated: TabStore = parsed[MINE_KEY] ? { [MINE_KEY]: parsed[MINE_KEY] } : {}
+    writeTabStore(migrated)
+    localStorage.removeItem(LEGACY_TAB_STORE_KEY)
+    return migrated
   } catch {
     return {}
   }
+}
+
+/** 这段配对的标签桶；不在配对桌面里返回空。 */
+function pairScopeKey(pairId: string): string {
+  return `pair:${pairId}`
 }
 
 function writeTabStore(store: TabStore): void {
@@ -146,7 +163,12 @@ export default function App(): React.JSX.Element {
   const joinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const room = status.room ?? null
+  const pair = status.pair ?? null
+  const pairOpen = Boolean(status.pairOpen && pair)
+  const pairId = pair?.id ?? ''
   const online = status.phase === 'online'
+  const pairIdRef = useRef('')
+  pairIdRef.current = pairId
 
   const statusRef = useRef(status)
   statusRef.current = status
@@ -173,10 +195,20 @@ export default function App(): React.JSX.Element {
 
   // ---------------------------------------------------------- 标签持久化
 
+  /** 当前这一屏属于哪个标签桶：房间也跟着配对走（房间和配对是同一批终端）。 */
+  const currentScopeKey = useCallback((): string | null => {
+    if (roomRef.current) {
+      const id = roomRef.current.pairId
+      return id ? pairScopeKey(id) : null
+    }
+    if (pairIdRef.current) return pairScopeKey(pairIdRef.current)
+    if (privateNodeRef.current !== null) return MINE_KEY
+    return null
+  }, [])
+
   const persistTabs = useCallback(() => {
-    // 只存「我的终端」：房间里的终端属于房间，房间一关 PTY 就没了。
-    if (roomRef.current || privateNodeRef.current === null) return
-    if (sessionsRef.current.length === 0) return
+    const scope = currentScopeKey()
+    if (!scope || sessionsRef.current.length === 0) return
     const items = sessionsRef.current
       .filter((item) => item.sessionId)
       .map((item, index) => ({
@@ -186,19 +218,20 @@ export default function App(): React.JSX.Element {
       }))
     if (items.length === 0) return
     const store = readTabStore()
-    store[MINE_KEY] = {
+    store[scope] = {
       active:
         sessionsRef.current.find((item) => item.id === activeIdRef.current)?.sessionId ?? null,
       items
     }
     writeTabStore(store)
-  }, [])
+  }, [currentScopeKey])
 
   /** 把主进程的会话快照合进标签列（按 leafId 去重，可以反复调）。 */
   const applySnapshot = useCallback((list: SessionAdoptedPayload[]) => {
     if (!Array.isArray(list) || list.length === 0) return
-    // 只有「我的终端」有历史标题可对；房间里一律用 relay 的编号。
-    const saved = roomRef.current ? undefined : readTabStore()[MINE_KEY]
+    // 标签桶按可见域取：房间/配对桌面用 pair:<id>，自己的桌面用 mine。
+    const scope = currentScopeKey()
+    const saved = scope ? readTabStore()[scope] : undefined
     const savedById = new Map((saved?.items ?? []).map((item) => [item.sessionId, item]))
     setSessions((prev) => {
       const known = new Set(prev.map((item) => item.id))
@@ -223,7 +256,8 @@ export default function App(): React.JSX.Element {
             owner: item.owner,
             cols: item.cols,
             rows: item.rows,
-            node: item.node
+            node: item.node,
+            pair: item.pair
           }
         })
       if (added.length === 0) return prev
@@ -236,11 +270,11 @@ export default function App(): React.JSX.Element {
       })
       return merged
     })
-  }, [])
+  }, [currentScopeKey])
 
   useEffect(() => {
     persistTabs()
-  }, [sessions, activeId, persistTabs])
+  }, [sessions, activeId, persistTabs, pairId])
 
   useEffect(() => {
     void window.rpty.getConfigInfo().then(setConfig)
@@ -278,13 +312,14 @@ export default function App(): React.JSX.Element {
 
     // 宿主上已有会话（房间里的另一台机器、或我上次留下的）：挂上去镜像同一块终端。
     const offAdopted = window.rpty.onAdopted(
-      ({ leafId, sessionId, owned, index, cols, rows, node, owner, title: relayTitle }) => {
+      ({ leafId, sessionId, owned, index, cols, rows, node, owner, title: relayTitle, pair }) => {
         setSessions((prev) => {
           if (prev.some((item) => item.id === leafId)) return prev
           if (index > seqRef.current) seqRef.current = index
-          const saved = roomRef.current
-            ? undefined
-            : readTabStore()[MINE_KEY]?.items.find((item) => item.sessionId === sessionId)
+          const scope = currentScopeKey()
+          const saved = scope
+            ? readTabStore()[scope]?.items.find((item) => item.sessionId === sessionId)
+            : undefined
           // 名字的优先级：relay（两端一致的真值）> 本机这份标签记忆 > 「终端 N」
           const title = relayTitle || saved?.title || tabTitle(index || ++seqRef.current)
           const order = saved?.order ?? index
@@ -305,7 +340,8 @@ export default function App(): React.JSX.Element {
               owner,
               cols,
               rows,
-              node
+              node,
+              pair: pair || undefined
             }
           ].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
         })
@@ -370,12 +406,17 @@ export default function App(): React.JSX.Element {
 
     const offReadOnly = window.rpty.onReadOnly((value) => setReadOnly(value))
 
-    // 房间关了：两个人一起回列表。这里只负责清屏和说明原因。
+    // 房间关了：终端属于配对，不跟着房间走 —— 只清掉房间这一层状态。
     const offRoomClosed = window.rpty.onRoomClosed(({ reason, peerName, byMe }) => {
-      setSessions([])
-      setActiveId(null)
-      setPrivateNode(null)
       privateNodeRef.current = null
+      // 没有配对（旧 relay / 旧客户端开的终端）才清屏；配对终端继续留在桌面上。
+      if (!roomRef.current?.pairId && !pairIdRef.current) {
+        setSessions([])
+        setActiveId(null)
+        setPrivateNode(null)
+      } else {
+        setPrivateNode(null)
+      }
       // 倒计时归零时我们已经自己走了：这条是回声，别再弹一次。
       if (autoLeftRef.current) {
         autoLeftRef.current = false
@@ -396,6 +437,16 @@ export default function App(): React.JSX.Element {
       )
     })
 
+    const offPairClosed = window.rpty.onPairClosed(({ byMe }) => {
+      setSessions([])
+      setActiveId(null)
+      setPrivateNode(null)
+      privateNodeRef.current = null
+      setError(
+        byMe ? '已解除配对：挂在这段配对下的终端已结束' : '对方解除了配对：那段配对下的终端已结束'
+      )
+    })
+
     return () => {
       offStatus()
       offState()
@@ -409,6 +460,7 @@ export default function App(): React.JSX.Element {
       offError()
       offReadOnly()
       offRoomClosed()
+      offPairClosed()
     }
   }, [])
 
@@ -628,14 +680,16 @@ export default function App(): React.JSX.Element {
   // 屏幕上的标签：房间看全部（relay 已经筛过），且只按 relay 的编号排序 ——
   // 两端集合一致、顺序也一致，唯一差别是「自己共享 / 对方共享」的标注。
   const visibleSessions = useMemo(() => {
-    if (room) {
-      return [...sessions].sort(
+    if (room || pairOpen) {
+      // 房间与配对桌面是同一批终端：只按 relay 的编号排，两端集合与顺序一致。
+      const scoped = pairId ? sessions.filter((item) => !item.pair || item.pair === pairId) : sessions
+      return [...scoped].sort(
         (a, b) => (a.index ?? a.order ?? 0) - (b.index ?? b.order ?? 0)
       )
     }
-    if (!myClientId) return sessions
-    return sessions.filter((item) => !item.owner || item.owner === myClientId)
-  }, [sessions, room, myClientId])
+    if (!myClientId) return sessions.filter((item) => !item.pair)
+    return sessions.filter((item) => !item.pair && (!item.owner || item.owner === myClientId))
+  }, [sessions, room, pairOpen, pairId, myClientId])
 
   const stepTab = useCallback(
     (delta: number) => {
@@ -679,9 +733,26 @@ export default function App(): React.JSX.Element {
     applySnapshot(list)
   }, [ownHostNode, applySnapshot])
 
+  /** 进配对桌面：不进通话也能看这段配对下的终端（对方离线也在）。 */
+  const openPairWorkspace = useCallback(async () => {
+    setError('')
+    setSessions([])
+    setActiveId(null)
+    privateNodeRef.current = null
+    pendingActiveRef.current = pairId ? (readTabStore()[pairScopeKey(pairId)]?.active ?? null) : null
+    const ok = await window.rpty.openPair()
+    if (!ok) {
+      setError('还没有配对：点一个客户端输密码，配对成功后这里会常驻')
+      return
+    }
+    const list = await window.rpty.snapshotSessions()
+    applySnapshot(list)
+  }, [pairId, applySnapshot])
+
   /** 回列表：撤画面、不动 PTY。 */
   const closeWorkspace = useCallback(async () => {
     privateNodeRef.current = null
+    if (pairOpen) await window.rpty.closePair()
     await window.rpty.activateNode(null)
     setPrivateNode(null)
     setSessions([])
@@ -903,8 +974,8 @@ export default function App(): React.JSX.Element {
     )
   }
 
-  // S2：上线了、还没进房间 —— 在线客户端列表。
-  if (!room && !privateNode) {
+  // S2：上线了、没进房间、也没停在配对桌面 —— 在线客户端列表。
+  if (!room && !privateNode && !pairOpen) {
     return (
       <>
         <DevicesScreen
@@ -917,6 +988,8 @@ export default function App(): React.JSX.Element {
           onPasswordSettings={openPasswordSettings}
           onSettings={() => setSettingsOpen(true)}
           passwordIsDefault={status.passwordIsDefault}
+          pair={pair}
+          onOpenPair={() => void openPairWorkspace()}
           onExitRelay={() => void handleDisconnect()}
           onReload={() => void window.rpty.getStatus().then(setStatus)}
           // 入口常驻：没宿主也要能点一次，点了会明确告诉你「本机 agent 没起来」，
@@ -948,15 +1021,19 @@ export default function App(): React.JSX.Element {
     : ''
   const title = room
     ? peerLabel
-    : activeDevice
-      ? deviceLabel(activeDevice)
-      : (privateNode ?? '')
+    : pairOpen
+      ? pair?.peer.name || pair?.peer.client || '配对'
+      : activeDevice
+        ? deviceLabel(activeDevice)
+        : (privateNode ?? '')
   const banner = !online
     ? status.phase === 'connecting' || status.phase === 'offline'
       ? '正在重连 relay…'
       : 'relay 已断开'
     : room?.phase === 'half'
       ? `对方掉线，正在等他回来 · 还剩 ${peerGoneLeft ?? room.grace ?? 30} 秒`
+      : pairOpen && pair && pair.peerOnline === false
+        ? `${pair.peer.name || '对方'} 不在线 · 这段配对下的终端仍然在跑`
 
       : !room && !status.agentOnline
         ? '本机宿主不在线'
@@ -987,6 +1064,9 @@ export default function App(): React.JSX.Element {
         onBack={() => void closeOrLeaveRef.current()}
         backLabel={room ? '离开通话' : '设备列表'}
         room={!!room}
+        pairMode={pairOpen}
+        pair={pair}
+        onUnpair={() => void window.rpty.unpair()}
         ownNode={ownHostNode}
       />
 
@@ -1012,7 +1092,9 @@ export default function App(): React.JSX.Element {
             <div className="empty">
               <p className="empty__title">还没有终端</p>
               <p className="empty__hint">
-                {room ? '按 ⌘T 在通话里开一个，两边都能看见' : '按 ⌘T 新建一个'}
+                {room || pairOpen
+                  ? '按 ⌘T 在配对里开一个，两边都能看见'
+                  : '按 ⌘T 新建一个'}
               </p>
               <button type="button" className="btn btn--primary" onClick={() => void requestCreate()}>
                 新建终端

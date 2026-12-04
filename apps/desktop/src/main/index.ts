@@ -63,7 +63,7 @@ const relay = new RelayClient({
   onState: (leafId, state, message) =>
     send(IpcChannel.SessionStateChanged, { leafId, state, message }),
   onExit: (leafId, exitCode) => send(IpcChannel.SessionExit, { leafId, exitCode }),
-  onAdopted: (leafId, sessionId, cols, rows, owned, index, node, owner, title) =>
+  onAdopted: (leafId, sessionId, cols, rows, owned, index, node, owner, title, pair) =>
     send(IpcChannel.SessionAdopted, {
       leafId,
       sessionId,
@@ -73,7 +73,8 @@ const relay = new RelayClient({
       index,
       node,
       owner,
-      title
+      title,
+      pair
     }),
   onError: (code, message) => send(IpcChannel.RelayError, { code, message }),
   onOwned: (leafId, owned) => send(IpcChannel.SessionOwned, { leafId, owned }),
@@ -84,6 +85,7 @@ const relay = new RelayClient({
   onReset: (leafId) => send(IpcChannel.SessionReset, { leafId }),
   onRoomClosed: (reason, peerName, byMe) =>
     send(IpcChannel.RelayRoomClosed, { reason, peerName, byMe }),
+  onPairClosed: (pair, byMe) => send(IpcChannel.RelayPairClosed, { pair, byMe }),
 })
 
 /**
@@ -366,6 +368,11 @@ function registerIpc(): void {
   ipcMain.handle(IpcChannel.RoomLeave, async () => {
     await relay.leaveRoom()
   })
+  ipcMain.handle(IpcChannel.PairOpen, async () => relay.openPair())
+  ipcMain.handle(IpcChannel.PairClose, async () => {
+    await relay.closePair()
+  })
+  ipcMain.handle(IpcChannel.PairUnpair, async () => relay.unpair())
   ipcMain.handle(IpcChannel.PasswordInfo, async () => relay.getPasswordInfo())
   ipcMain.handle(IpcChannel.PasswordSet, async (_event, password: string) =>
     relay.setPassword(password)

@@ -2,40 +2,53 @@
 """
 rpty relay —— 云中继。
 
+
 三个端点：
 
     /agent        被控端（PTY 宿主）长连接，JSON 信令，?node=<id> 区分节点
     /ctl          控制端长连接，JSON 信令
     /d/<token>    某个会话的数据通道，纯二进制
 
+
 一台 relay 可以同时挂多个宿主节点（各自一个 node_id），控制端创建终端时用
 target 指定开在哪台。不同节点互不顶替，只有同一个 node_id 重连才算替换。
+
 
 数据通道是 **1:N 多播**：一个 PTY 只有一条 agent 侧连接（role=agent），
 可以有任意多条控制端连接（role=ctl）。agent 的输出广播给所有 viewer，
 任何 viewer 的按键都汇进同一条连接写回 PTY —— 这就是「多个客户端看同一
 块终端、谁敲都同步」的模式（Orca Mobile 那种镜像）。
 
+
 新 viewer 连上时，relay 给 agent 发 VIEWER_JOINED，agent 回一份环形缓冲
 快照，relay 定向只发给这个新 viewer，然后才开始给它推增量。中间到得太
 早的增量先排队，不会和历史混序。
 
+
 relay 不解析终端字节流、不生成会话 id；token 由控制端生成。
+
 
 状态模型（一份事实，四个实体）：
 
-    Client {id, conns[], name, host, room}   —— 一个客户端进程 = 在线列表的一行
-    Node   {id, ws, name, platform, last_list} —— 一台被控机上的宿主进程
-    Session{id, token, node, owner, room, index} —— 一个 PTY：跑在哪、属于谁、几号
-    Room   {id, members[2], state, sessions}  —— 一次一对一通话，房间外不可见
+    Client {id, conns[], name, host, room, pair}  —— 一个客户端进程 = 在线列表的一行
+    Node   {id, ws, name, platform, last_list}    —— 一台被控机上的宿主进程
+    Session{id, token, node, owner, pair, index}  —— 一个 PTY：跑在哪、谁开的、挂哪段配对
+    Pair   {id, members[2], active, state}        —— 一段长期关系 + 它的通话态
 
-「谁在线」= clients 里那条有没有 conns；「谁在通话中」= Client.room 非空。
-会话有两个可见域：私有（owner = 某个客户端）和房间（room = 某次通话）。
+
+「谁在线」= clients 里那条有没有 conns；「谁在通话中」= Client.room 非空（值就是 pair id）。
+
+
+命名约定：对外信令仍是 ROOM_*（客户端契约，别动），内部已经没有 Room 对象 ——
+信令里的 "room" 字段就是这段配对的 id；`Pair.active` 就是"通话中"。
+终端只有两个可见域：配对（session.pair = 某段配对）和私有（owner = 某个客户端）。
 **服务端按可见域逐个挑人发**，不是"广播给所有人、客户端自己过滤" —— 后者是自觉，不是边界。
 
-房间是强耦合的：一方断线先进入 30 秒宽限（断网重连能续），超时或任一方离开就关房，
+
+通话是强耦合的：一方断线先进入 30 秒宽限（断网重连能续），超时或任一方离开就结束通话，
 房间里的 PTY 一起销毁，两人都回到列表。
 归属、编号、认领记录、房间落盘在 RPTY_STATE_FILE，重启后不换主人、不重号、不泄密。
+
 
 环境变量：
     RPty_TOKEN      必填，agent 与 ctl 共用的共享密钥
@@ -44,7 +57,9 @@ relay 不解析终端字节流、不生成会话 id；token 由控制端生成�
     RPty_STATE_FILE 默认 /data/relay-state.json
 """
 
+
 from __future__ import annotations
+
 
 import asyncio
 import base64
@@ -60,8 +75,10 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
+
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
+
 
 # ---- websockets 12.x / 15.x 差异，全部收在这十几行里 ---------------------
 # 15 起默认换成新的 asyncio 实现：handler 收到的是 ServerConnection，
@@ -90,6 +107,7 @@ def ws_path(ws: Any) -> str:
 
 
 LOG = logging.getLogger("relay")
+
 
 # 终端输出可能一次来很大（比如 cat 一个二进制文件），但不能无限。
 MAX_MESSAGE = 8 * 1024 * 1024
@@ -132,6 +150,9 @@ class Node:
     platform: str = ""
     # 最近一次这个节点报上来的会话列表，新控制端一连上就能拿到。
     last_list: Optional[Dict[str, Any]] = None
+    # 会话在本节点的列表里连续缺席几次。配对域存活过房间之后，会话不再随房间销毁，
+    # 宿主真的没了要有人把它摘掉 —— 但重连中途可能只报半份列表，连续 2 次才摘。
+    missing: Dict[str, int] = field(default_factory=dict)
 
     def summary(self) -> Dict[str, Any]:
         sessions = (self.last_list or {}).get("sessions") or []
@@ -164,6 +185,9 @@ class Client:
     pw_hash: str = ""
     # 还在用默认密码 admin123：UI 要显性提示，不然等于告诉别人"试 admin123 就能进"。
     pw_default: bool = False
+    # 配对关系（pair id）。跟房间不同：关房不清，直到任一方显式解除配对。
+    # 配对期间开的终端挂在这个 id 上，两边桌面长期可见（对方离线也在）。
+    pair: str = ""
 
     @property
     def online(self) -> bool:
@@ -177,20 +201,19 @@ class Session:
     id: str
     token: str = ""
     node: str = ""
-    # 谁的桌面（client id）。空 = 无主，会被认领给 default_claimant。
-    # 只在**私有域**里有意义：room 非空时，可见性完全由房间决定，owner 不参与。
+    # 归属：谁开的这条终端。私有域里它就是可见性判据；
+    # 配对域里只用于界面标注（自己共享 / 对方共享），可见性由 pair 决定。
     owner: str = ""
-    # 可见域二：房间 id。非空 = 这条终端属于房间，只有房间成员看得见。
-    room: str = ""
     index: int = 0
     cols: int = 0
     rows: int = 0
-    # 归属是"认领"来的（不是真的由某个客户端创建）。换主人时只迁移这些。
-    claimed: bool = False
     # 用户改过的名字（空 = 还没改过，界面用「终端 N」）。
     # 存在 relay 上、跟着 session 落盘，两端看到的是同一个标题 ——
     # 只改本地的话，房间里一边叫「构建」，另一边还是「终端 3」。
     title: str = ""
+    # 父键：这条终端挂在哪个配对号上。配对号查不到 = 记录作废（见 _prune_orphans）。
+    # 归属只记 owner（谁开的），pair 只决定"谁和谁能看"。
+    pair: str = ""
 
 
 @dataclass
@@ -222,28 +245,28 @@ class Channel:
 
 
 @dataclass
-class Room:
-    """一次一对一通话：两个客户端，共享同一批终端，房间外不可见。
+class Pair:
+    """一段持久配对：两个客户端之间的长期关系。
 
-    生命周期就是"两条连接同时都在"的那段时间：
+    关系是长期的，通话是它的一个状态（active/state）—— 不再单独有 Room 对象。
+    配对可以反复开合（通话结束 active=False），直到任一方显式解除。
 
-        INVITE → ACCEPT → open ──一方断线──→ half（30 秒宽限）
-                            └──重连──────────→ open
-                            └──超时 / 任一方离开 / 关窗──→ 关闭（终端一起销毁）
+    终端挂在配对号下（session.pair）：父键查不到 = 记录作废。
+    解除配对时挂在上面的终端一起结束。
 
-    排他：一个客户端同时只能在一个房间里，所以 members 最多两个。
+    id 由两个 client id 排序后 hash 出来（`pair_id_of`），确定性：谁先发起、
+    relay 重启、本地 `~/.rpty/peers/<id>/` 重算，都是同一个值。
     """
 
     id: str
     members: List[str] = field(default_factory=list)
-    # open：两人都连着；half：一方断线，正在等它重连。
-    state: str = "open"
-    # 房间里的 session_id，关房时按这份名单让宿主销毁 PTY。
-    sessions: set = field(default_factory=set)
-    # 从两人各自的私有桌面「借」进来的 session_id：本来就在跑，散场时还回去，
-    # PTY 不杀。房间里现开的那些不在这张名单上，关房就跟着房间一起销毁。
-    borrowed: set = field(default_factory=set)
     created_at: float = 0.0
+    # 用户给这段关系起的名字（目前只有本地 peer.json 用，relay 先留字段）。
+    name: str = ""
+    # 通话态：配着对不等于在通话。active=False 就只是"搭子关系"。
+    active: bool = False
+    # active 时的连通状态：open = 两人都连着；half = 一方掉线，宽限中。
+    state: str = "open"
 
 
 class Relay:
@@ -258,14 +281,11 @@ class Relay:
         # session_id -> Session，同时承担路由 / 归属 / 发号。
         self.sessions: Dict[str, Session] = {}
 
-        # ---- 房间：一对一的私密会话
-        # room_id -> Room。房间里的终端只有 members 看得见。
-        self.rooms: Dict[str, Room] = {}
-        # 待对方同意的邀请：被邀请的 client id -> {"from": 谁, "at": 什么时候}
-        # 邀请那套已经删掉：配对靠密码，不再需要"待处理的邀请"这张表。
-        # 宽限期计时器：room_id -> 定时任务，重连时要能取消。
-        self._room_timers: Dict[str, Any] = {}
-        self._room_seq = 0
+        # ---- 配对：一段关系 + 它的通话态（Room 已折叠进来，不再单独一张表）
+        # pair_id -> Pair。关系比通话长命：通话断了关系还在，直到显式解除配对。
+        self.pairs: Dict[str, Pair] = {}
+        # 宽限期计时器：pair_id -> 定时任务，重连时要能取消。
+        self._grace_timers: Dict[str, Any] = {}
 
         # ---- 两张索引
         # 连接 -> 客户端，握手时建，断开时删。
@@ -276,17 +296,8 @@ class Relay:
         self.viewers: Dict[str, Viewer] = {}
         self._cid_seq = 0
 
-        # 全局会话编号：多节点各自从 1 数会撞号，由 relay 统一分配。
-        self.seq = 0
-        # 每个「可见域」各自的编号：房间一间一套、每个客户端私有桌面一套。
-        # 新配对从 1 开始，而不是接着全世界的会话数往下数。
-        self.scope_seq: Dict[str, int] = {}
-
-        # 无主会话（归属机制上线前建的、或 relay 重启把表弄丢的）统一认给第一个
-        # 带 client 参数连上的控制端。这样「共享」标签永远只出现在非主人那一端，
-        # 不会出现两个窗口都标共享的情况。
-        self.default_claimant: str = ""
-        self.claimant_primary = False
+        # 编号由客户端决定（它自己数自己那批），relay 只在缺号时兜底 max+1。
+        # 这样 relay 不用维护每个作用域的计数器，也不会因为重启把号数乱。
 
         # 归属与编号落盘，relay 重启不再把这些状态清零。
         self.state_file = os.environ.get("RPTY_STATE_FILE", "/data/relay-state.json")
@@ -328,7 +339,22 @@ class Relay:
             client.name = name
         if host:
             client.host = host
+        # 配对关系比连接长命：Client 对象是随连接建/删的，重连（或 relay 重启）之后
+        # 必须从 self.pairs 里把它重新挂回来，否则新开的终端会被当成私有终端。
+        if client_id and not client.pair:
+            client.pair = self.pair_of_client(client_id)
         return client
+
+    def pair_of_client(self, client_id: str) -> str:
+        """这个客户端当前所属的配对 id（没有就空）。
+
+        理论上一个人同时只该有一段配对；历史数据里可能因为换过搭子而有多段，
+        取最新的一段 —— 新开的终端跟着最近一次配对走。
+        """
+        mine = [pair for pair in self.pairs.values() if client_id in pair.members]
+        if not mine:
+            return ""
+        return max(mine, key=lambda pair: pair.created_at).id
 
     def _ensure_session(self, sid: str) -> Session:
         session = self.sessions.get(sid)
@@ -424,10 +450,9 @@ class Relay:
     # ------------------------------------------------------------ 状态落盘
 
     def _load_state(self) -> None:
-        """启动时把上次的归属、编号、认领者读回来。
+        """启动时把上次的归属、编号、配对与通话态读回来。
 
-        没有这个，relay 每重启一次，所有终端就"换一次主人"：编号从头数、
-        归属全清空，用户看到的就是两个窗口都标共享。
+        终端本身不落盘：它们属于宿主，宿主重连后会重新上报。
         """
         try:
             with open(self.state_file, "r", encoding="utf-8") as f:
@@ -454,79 +479,46 @@ class Relay:
                 if sid and value > 0:
                     self._ensure_session(str(sid)).index = value
 
-        claimant = data.get("claimant") or ""
-        if isinstance(claimant, str) and claimant:
-            self.default_claimant = claimant
-        self.claimant_primary = bool(data.get("claimant_primary"))
-
-        claimed = data.get("claimed") or []
-        if isinstance(claimed, list):
-            for sid in claimed:
-                if sid:
-                    self._ensure_session(str(sid)).claimed = True
-
-        # 房间也要活过重启：否则 relay 一重启，房间里的终端全变成"无主"，
-        # 谁都能看见 —— 那就是隐私漏洞，不是可用性问题。
-        rooms = data.get("rooms") or {}
-        if isinstance(rooms, dict):
-            for room_id, raw in rooms.items():
+        # 配对关系比通话长命：重启后关系还在、终端父键还能对上。
+        pairs = data.get("pairs") or {}
+        if isinstance(pairs, dict):
+            for pid, raw in pairs.items():
                 if not isinstance(raw, dict):
                     continue
                 members = [str(x) for x in (raw.get("members") or []) if x]
                 if len(members) != 2:
                     continue
-                room = Room(
-                    id=str(room_id),
+                self.pairs[str(pid)] = Pair(
+                    id=str(pid),
                     members=members,
-                    state=str(raw.get("state") or "half"),
                     created_at=float(raw.get("created_at") or 0),
+                    name=str(raw.get("name") or ""),
+                    # 通话态不跨重启：进程刚起，没人真的"在通话中"。
+                    # 恢复成 active 会让在线列表谎报"通话中"，等下一次真实 join 再置位。
+                    active=False,
+                    state="open",
                 )
-                self.rooms[room.id] = room
-                for sid in raw.get("sessions") or []:
-                    session = self._ensure_session(str(sid))
-                    session.room = room.id
-                    room.sessions.add(str(sid))
-                for sid in raw.get("borrowed") or []:
-                    room.borrowed.add(str(sid))
 
-        for sid, room_id in (data.get("session_room") or {}).items():
-            if sid and room_id and str(room_id) in self.rooms:
-                self._ensure_session(str(sid)).room = str(room_id)
+        for sid, pid in (data.get("session_pair") or {}).items():
+            if sid and pid:
+                self._ensure_session(str(sid)).pair = str(pid)
 
         for sid, title in (data.get("titles") or {}).items():
             if sid and isinstance(title, str) and title.strip():
                 self._ensure_session(str(sid)).title = title.strip()[:SESSION_TITLE_MAX]
 
-        self._room_seq = max(
-            (
-                int(room.id[1:])
-                for room in self.rooms.values()
-                if room.id[:1] == "r" and room.id[1:].isdigit()
-            ),
-            default=0,
-        )
+        self._prune_orphan_sessions()
 
-        raw_scope = data.get("scope_seq") or {}
-        if isinstance(raw_scope, dict):
-            for key, value in raw_scope.items():
-                try:
-                    self.scope_seq[str(key)] = int(value)
-                except (TypeError, ValueError):
-                    continue
-
-        self.seq = max((s.index for s in self.sessions.values()), default=0)
         LOG.info(
-            "恢复状态：会话 %d 条（有主 %d），认领者 %s",
+            "恢复状态：会话 %d 条、配对 %d 段",
             len(self.sessions),
-            sum(1 for s in self.sessions.values() if s.owner),
-            self.default_claimant[:8] or "-",
+            len(self.pairs),
         )
 
     def _save_state(self) -> None:
-        """整份写回。会话数量在几十的量级，直接覆盖比增量维护省事。
+        """整份写回：只存元数据，不存终端本身（终端属于宿主）。
 
-        文件格式与旧版保持一致（owners / index / claimant / claimant_primary / claimed），
-        线上 /data/relay-state.json 不需要迁移。
+        配对与终端的父键一起落盘：重启后关系还在、可见性不变。
         """
         tmp = f"{self.state_file}.tmp"
         try:
@@ -536,27 +528,18 @@ class Relay:
                     {
                         "owners": {s.id: s.owner for s in self.sessions.values() if s.owner},
                         "index": {s.id: s.index for s in self.sessions.values() if s.index > 0},
-                        "claimant": self.default_claimant,
-                        "claimant_primary": self.claimant_primary,
-                        "claimed": sorted(s.id for s in self.sessions.values() if s.claimed),
-                        # 房间与会话的可见域一起落盘：重启后房间里的终端仍然是私密的，
-                        # 不能退化成"无主"被谁都能看见。
-                        "rooms": {
-                            room.id: {
-                                "members": list(room.members),
-                                "state": room.state,
-                                "created_at": room.created_at,
-                                "sessions": sorted(room.sessions),
-                                "borrowed": sorted(room.borrowed),
+                        "pairs": {
+                            p.id: {
+                                "members": list(p.members),
+                                "created_at": p.created_at,
+                                "name": p.name,
                             }
-                            for room in self.rooms.values()
+                            for p in self.pairs.values()
                         },
-                        "session_room": {
-                            s.id: s.room for s in self.sessions.values() if s.room
+                        "session_pair": {
+                            s.id: s.pair for s in self.sessions.values() if s.pair
                         },
-                        # 名字是用户起的，重启不能丢：否则一轮发布就把所有标签打回「终端 3」
                         "titles": {s.id: s.title for s in self.sessions.values() if s.title},
-                        "scope_seq": self.scope_seq,
                     },
                     f,
                     ensure_ascii=False,
@@ -564,27 +547,6 @@ class Relay:
             os.replace(tmp, self.state_file)
         except Exception as exc:
             LOG.warning("状态保存失败：%s", exc)
-
-    def _promote_claimant(self, client_id: str) -> None:
-        """把「无主会话」的主人换成主窗口，并把它之前认领来的归属一起搬过去。
-
-        只搬自己认领来的（claimed），真正由别人创建的会话不动 ——
-        否则你在副本窗口里新建的终端会莫名其妙变成主窗口的。
-        """
-        old = self.default_claimant
-        if old == client_id:
-            self._save_state()
-            return
-        self.default_claimant = client_id
-        moved = 0
-        for session in self.sessions.values():
-            if session.claimed and (not old or session.owner == old):
-                session.owner = client_id
-                moved += 1
-        self._save_state()
-        LOG.info("主窗口认领：%s -> %s，迁移 %d 个会话", old[:8] or "-", client_id[:8], moved)
-
-    # ------------------------------------------------------------ 可见性
 
     async def _push_session_lists(
         self, client_id: str, ws: Optional[Any] = None
@@ -612,33 +574,26 @@ class Relay:
     def _session_visible(self, client_id: str, session: Session) -> bool:
         """一条终端对某个客户端是否可见 —— 「小黑屋」的唯一判据。
 
-        两个可见域，只有这两种：
+        只有两种：
 
-        房间域（session.room 非空）：只有房间成员看得见。房间外的人连列表都收不到，
-            数据面也用同一条判断（P2 在 /d 上再拦一道）。
-        私有域（session.room 为空）：只有主人看得见；无主的归默认认领者。
+        配对：终端挂着配对号（session.pair），这段配对的成员看得见。
+            配对号查不到 = 记录作废，谁都看不见。
+        私有：owner 自己，且 owner 确实是这台机器的宿主。
+            无主（owner 为空）谁都不给 —— 「判不出来就不发」。
 
-        注意：这里判断的是"服务端发不发"，不是"界面显不显示"。界面过滤是客户端自觉，
-        不能当隐私边界用。
+        注意：这里判断的是"服务端发不发"，不是"界面显不显示"。
         """
-        if session.room:
-            room = self.rooms.get(session.room)
-            return bool(room) and client_id in room.members
-        if session.owner:
-            if not self._client_hosts(session.owner, session):
-                # 脏归属：记在名下的客户端并不是这台机器的宿主（历史认领留下的）。
-                # 不认这条归属，退化成「无主」—— 交回这台机器自己的客户端，
-                # 而不是把它当成别人的私有终端，也不是谁都能看。
-                return self._client_hosts(client_id, session)
-            if session.owner != client_id:
-                return False
-            # 归属还得和机器对得上：owner 记的是客户端，可终端是开在某台机器上的。
-            # 历史状态里存在「A 机器的主窗口认领了 B 机器的会话」，只比 owner
-            # 就会把这些终端当成 A 的私有终端发出去 —— 跨机器串台的另一半。
+        if session.pair:
+            pair = self.pairs.get(session.pair)
+            return bool(pair) and client_id in pair.members
+        if not session.owner:
+            return False
+        if not self._client_hosts(session.owner, session):
+            # 脏归属：记在名下的客户端并不是这台机器的宿主（历史认领留下的）。
+            # 退化成「无主」，交给这台机器自己的客户端，而不是当成别人的私有终端。
             return self._client_hosts(client_id, session)
-        # 无主：只发给「这台机器的宿主」。认领机制会把任何机器上的孤儿会话记到
-        # 主窗口名下，谁都不问它在哪台机器上 —— 那是跨机器串台的入口。
-        # 所以判据不是「谁是主窗口」，而是「这台机器是不是你在托管」。
+        if session.owner != client_id:
+            return False
         return self._client_hosts(client_id, session)
 
     def _client_hosts(self, client_id: str, session: Session) -> bool:
@@ -654,13 +609,6 @@ class Relay:
             return False
         return client.host == session.node
 
-    def _claimant_hosts(self, session: Session) -> bool:
-        """默认认领者是不是这台机器的宿主 —— 无主会话认领的唯一附加条件。"""
-        claimant = self.clients.get(self.default_claimant) if self.default_claimant else None
-        if claimant is None or not claimant.host or not session.node:
-            return False
-        return claimant.host == session.node
-
     def _row_visible(self, client_id: str, row: Dict[str, Any]) -> bool:
         """列表里的一行（SESSION_LIST 的 item）是否该发给这个客户端。"""
         sid = str((row or {}).get("session_id") or "")
@@ -673,18 +621,22 @@ class Relay:
 
     # ------------------------------------------------------------ 房间
 
-    def _client_room(self, client_id: str) -> Optional[Room]:
+    def _client_call(self, client_id: str) -> Optional[Pair]:
+        """这个客户端当前所在的那通电话（没有就 None）。
+
+        client.room 存的就是 pair id。指针失效（relay 重启、配对被解除）就地清掉，
+        否则这个人会被永久判成「通话中」：别人点他显示"对方忙"，他自己建不了新通话，
+        而在线列表上他又显示空闲 —— 最难查的一类不一致。
+        """
         client = self.clients.get(client_id)
         if client is None or not client.room:
             return None
-        room = self.rooms.get(client.room)
-        if room is None:
-            # 指针指向一间已经不存在的房间（relay 重启、房间被清掉、指针没来得及回收）。
-            # 留着它这个人会被永久判成「通话中」：别人点他被告知「对方正在私密会话中」，
-            # 他自己也建不了新房 —— 而在线列表上他又显示空闲，最难查的一类不一致。
-            LOG.info("清理失效的房间指针：%s -> %s", client_id[:8], client.room)
+        pair = self.pairs.get(client.room)
+        if pair is None or not pair.active:
+            LOG.info("清理失效的通话指针：%s -> %s", client_id[:8], client.room)
             client.room = ""
-        return room
+            return None
+        return pair
 
     async def _send_to_client(self, client_id: str, payload: Dict[str, Any]) -> None:
         client = self.clients.get(client_id)
@@ -693,38 +645,78 @@ class Relay:
         for ws in list(client.conns):
             await self.send_json(ws, payload)
 
-    def _new_room_id(self) -> str:
-        self._room_seq += 1
-        return f"r{self._room_seq:04d}"
-
-    def _peer_of(self, room: Room, client_id: str) -> str:
-        for cid in room.members:
+    def _peer_of(self, pair: Pair, client_id: str) -> str:
+        for cid in pair.members:
             if cid != client_id:
                 return cid
         return ""
 
-    async def _open_room(self, a: str, b: str) -> Room:
-        """双向同意后建房间：两人各收一份 ROOM_OPEN，带对方的客户端卡片。"""
-        room = Room(id=self._new_room_id(), members=[a, b], created_at=time.time())
-        self.rooms[room.id] = room
+    def _peer_of_pair(self, pair_id: str, client_id: str) -> Dict[str, Any]:
+        """配对里的另一个人（给本人的卡片用）。查不到就返回空身份。"""
+        pair = self.pairs.get(pair_id) if pair_id else None
+        if pair is None:
+            return {"client": "", "name": "", "host": "", "online": False}
+        for cid in pair.members:
+            if cid != client_id:
+                peer = self.clients.get(cid)
+                return {
+                    "client": cid,
+                    "name": peer.name if peer else "",
+                    "host": peer.host if peer else "",
+                    "online": bool(peer and peer.online),
+                }
+        return {"client": "", "name": "", "host": "", "online": False}
+
+    @staticmethod
+    def pair_id_of(a: str, b: str) -> str:
+        """两个 client id 的确定性配对 id。
+
+        排序后 hash：谁先发起、relay 重启、本地 `~/.rpty/peers/<id>/` 重算都是同一个值，
+        两端不需要额外同步就能对上同一条关系。
+        """
+        key = "|".join(sorted([a, b]))
+        return "p" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+    async def _open_call(self, a: str, b: str) -> Pair:
+        """双向同意后开始通话：两人各收一份 ROOM_OPEN，带对方的客户端卡片。
+
+        通话态挂在 Pair 上（active/state），不再单独建"房间"对象 ——
+        配对是长期关系，通话是它的一种状态。
+        """
+        pid = self.pair_id_of(a, b)
+        pair = self.pairs.get(pid)
+        if pair is None:
+            pair = Pair(id=pid, members=sorted([a, b]), created_at=time.time())
+            self.pairs[pid] = pair
+        pair.active = True
+        pair.state = "open"
         for cid in (a, b):
             client = self.clients.get(cid)
             if client is not None:
-                client.room = room.id
-        # 不搬私有终端进房间。点进对方机器看到的是「那台机器」，本机原来开着的终端
-        # 不该跟着跳进来，对面的私有终端也不该被顺手暴露 —— 真机上正是这一条让
-        # 台式机客户端里冒出了另一台 Mac 的终端。房间从空开始，只装房间里新开的终端。
+                client.pair = pid
+                client.room = pid
+
+        # 父键一次性挂上：这两个人现有的终端（不管什么时候开的）都归到这段配对下。
+        # 终端跟着人走，不跟着上一段关系。
+        retagged = 0
+        for session in self.sessions.values():
+            if session.owner in (a, b) and session.pair != pid:
+                session.pair = pid
+                retagged += 1
+        if retagged:
+            LOG.info("配对 %s 挂上 %d 条既有终端", pid, retagged)
         self._save_state()
 
         for cid in (a, b):
-            peer_id = self._peer_of(room, cid)
+            peer_id = self._peer_of(pair, cid)
             peer = self.clients.get(peer_id)
             await self._send_to_client(
                 cid,
                 {
                     "type": "ROOM_OPEN",
-                    "room": room.id,
-                    "members": room.members,
+                    "room": pid,
+                    "pair": pid,
+                    "members": pair.members,
                     "peer": {
                         "client": peer_id,
                         "name": peer.name if peer else "",
@@ -734,68 +726,125 @@ class Relay:
             )
         for cid in (a, b):
             await self._push_session_lists(cid)
-        LOG.info("房间 %s 打开：%s <-> %s", room.id, a[:8], b[:8])
+        LOG.info("通话开始 %s：%s <-> %s", pid, a[:8], b[:8])
         await self.broadcast_clients()
-        return room
+        return pair
 
-    async def _close_room(self, room_id: str, reason: str, by: str = "") -> None:
-        """关房：通知双方、销毁房间内终端、两人一起回列表。"""
-        room = self.rooms.pop(room_id, None)
-        if room is None:
+    async def _close_call(self, room_id: str, reason: str, by: str = "") -> None:
+        """结束通话：关系还在（Pair.active=False），终端一个都不动。
+
+        旧语义里房间拥有终端、关房要销毁；现在终端属于宿主，通话只是"谁在看"。
+        """
+        pair = self.pairs.get(room_id)
+        if pair is None or not pair.active:
             return
-        timer = self._room_timers.pop(room_id, None)
+        pair.active = False
+        pair.state = "open"
+        timer = self._grace_timers.pop(room_id, None)
         if timer is not None:
             timer.cancel()
 
-        # 房间里的终端跟着房间一起销毁：房间关了就没有合法观看者，
-        # 留一个没人能连的 PTY 只是占资源、扩泄漏面。
-        for sid in list(room.sessions):
-            # 借来的：散场后回到原主人的私有桌面。owner 一直没动，清掉 room 就归位了。
-            # 数据面照样收尾 —— 房间外的观看者不能因为房间关了继续挂在别人终端上。
-            if sid in room.borrowed:
-                borrowed = self.sessions.get(sid)
-                if borrowed is not None:
-                    borrowed.room = ""
-                    if borrowed.token:
-                        # 借来的终端不随房间销毁：PTY 还活着，数据通道也必须留着。
-                        # 连通道一起 pop 的话，下次进房的新 viewer 会挂在一个不知道
-                        # node 的新通道上，relay 也就不会向 agent 要快照 ——
-                        # 用户看到的会是一块永远空白的终端（shell 空闲时连增量都没有）。
-                        # 这里只把房间里的 viewer 请出去，agent 连接与 channel.node 保留。
-                        await self._detach_viewers(borrowed.token, "room_closed")
-                continue
-
-            session = self.sessions.pop(sid, None)
-            node = self.nodes.get(session.node) if session is not None and session.node else None
-            if node is not None and node.ws is not None:
-                await self.send_json(
-                    node.ws, {"type": "SESSION_CLOSE", "session_id": sid, "target": node.id}
-                )
-            # 数据面也要一起收尾：不关 viewer 的话，那条连接会挂在一个已经没人管的
-            # 通道上，画面停在最后一帧，用户以为终端还在。
-            if session is not None and session.token:
-                await self._close_data_channel(session.token, "session_closed")
-            self._drop_from_lists(sid)
-        room.sessions.clear()
-
-        for cid in room.members:
+        for cid in pair.members:
             client = self.clients.get(cid)
             if client is not None and client.room == room_id:
                 client.room = ""
             # by = 谁主动离开的（超时是空）。发起离开的那一端要显示「你已离开通话」，
             # 而不是第三人称的「通话已结束」。
             await self._send_to_client(
-                cid, {"type": "ROOM_CLOSED", "room": room_id, "reason": reason, "by": by}
+                cid,
+                {
+                    "type": "ROOM_CLOSED",
+                    "room": room_id,
+                    "pair": room_id,
+                    "reason": reason,
+                    "by": by,
+                },
             )
-            # 还回去的终端要重新回到主人的列表里：不推这一下，他回桌面会看到它们消失。
             await self._push_session_lists(cid)
-        LOG.info("房间 %s 关闭（%s）", room_id, reason)
+        LOG.info("通话结束 %s（%s）", room_id, reason)
         self._save_state()
         await self.broadcast_clients()
 
-    def _schedule_room_grace(self, room_id: str, grace: Optional[float] = None) -> None:
-        """一方断线后开始计时。期间重连就取消，超时才关房。"""
-        if room_id in self._room_timers:
+    async def _handle_unpair(self, ws: Any, client: Client, msg: Dict[str, Any]) -> None:
+        """解除配对：配对号作废，挂在上面的终端记录随之作废（PTY 一并关掉）。
+
+        「配对号是终端的父键」—— 父键没了，记录就不该存在。留着一堆没人能连的
+        PTY 只是占宿主资源、扩泄漏面，所以这里明确收尾，不是偷偷留着。
+        """
+        pid = str(msg.get("pair") or client.pair or "")
+        pair = self.pairs.get(pid) if pid else None
+        if pair is None or client.id not in pair.members:
+            await self._error(ws, "no_pair", "你们没有在配对中")
+            return
+
+        was_active = pair.active
+        self.pairs.pop(pid, None)
+        timer = self._grace_timers.pop(pid, None)
+        if timer is not None:
+            timer.cancel()
+        # 父键作废 → 挂在上面的终端全部作废。
+        orphans = [s for s in self.sessions.values() if s.pair == pid]
+        for session in orphans:
+            await self._retire_session(session, "unpaired")
+
+        for cid in pair.members:
+            member = self.clients.get(cid)
+            if member is not None:
+                if member.pair == pid:
+                    member.pair = ""
+                if member.room == pid:
+                    member.room = ""
+            # 正在通话中解除配对：先让两端退出通话界面，再关配对桌面。
+            if was_active:
+                await self._send_to_client(
+                    cid,
+                    {
+                        "type": "ROOM_CLOSED",
+                        "room": pid,
+                        "pair": pid,
+                        "reason": "unpaired",
+                        "by": client.id,
+                    },
+                )
+            await self._send_to_client(cid, {"type": "PAIR_CLOSED", "pair": pid, "by": client.id})
+
+        for cid in pair.members:
+            await self._push_session_lists(cid)
+        LOG.info("配对 %s 解除（by %s），%d 条终端作废", pid, client.id[:8], len(orphans))
+        self._save_state()
+        await self.broadcast_clients()
+
+    async def _retire_session(self, session: Session, reason: str) -> None:
+        """作废一条终端记录：通知宿主关掉 PTY、关数据通道、从所有缓存与表里摘掉。
+
+        父键查不到、宿主连续不报、配对解除，三条路都走这里 —— 语义统一：
+        记录没了，PTY 也不该留着（否则宿主上多一个谁都连不上的孤儿进程）。
+        """
+        sid = session.id
+        self.sessions.pop(sid, None)
+        node = self.nodes.get(session.node) if session.node else None
+        if node is not None and node.ws is not None:
+            await self.send_json(
+                node.ws, {"type": "SESSION_CLOSE", "session_id": sid, "target": node.id}
+            )
+        if session.token:
+            await self._close_data_channel(session.token, reason)
+        self._drop_from_lists(sid)
+
+    def _prune_orphan_sessions(self) -> int:
+        """启动时清理父键已经不在的终端记录。
+
+        进程刚起，宿主还没连上来，不能在这里发 SESSION_CLOSE —— 只摘记录；
+        宿主下次上报会带着旧 session_id 重新进来，当作新记录处理（没有父键）。
+        """
+        orphans = [s for s in self.sessions.values() if s.pair and s.pair not in self.pairs]
+        for session in orphans:
+            self.sessions.pop(session.id, None)
+        return len(orphans)
+
+    def _schedule_grace(self, pid: str, grace: Optional[float] = None) -> None:
+        """一方断线后开始计时。期间重连就取消，超时才结束通话。"""
+        if pid in self._grace_timers:
             return
         # 默认值在调用时取，不在定义时绑定 —— 否则测试改 ROOM_GRACE_SECONDS 不生效。
         delay = ROOM_GRACE_SECONDS if grace is None else grace
@@ -803,47 +852,49 @@ class Relay:
         async def _expire() -> None:
             try:
                 await asyncio.sleep(delay)
-                room = self.rooms.get(room_id)
-                if room is None or room.state != "half":
+                pair = self.pairs.get(pid)
+                if pair is None or not pair.active or pair.state != "half":
                     return
-                await self._close_room(room_id, "peer_timeout")
+                await self._close_call(pid, "peer_timeout")
             finally:
-                self._room_timers.pop(room_id, None)
+                self._grace_timers.pop(pid, None)
 
-        self._room_timers[room_id] = asyncio.create_task(_expire())
+        self._grace_timers[pid] = asyncio.create_task(_expire())
 
     async def _room_sweep_once(self) -> None:
-        """房间活性巡检：房间全靠两条活连接撑着。
+        """通话活性巡检：一通电话全靠两条活连接撑着。
 
-        指针丢了、连接半死、relay 重启把房间从内存里丢了而客户端还指着它 ——
-        任何一种都会留下"幽灵房间"：房间里没人，别人点进来却被告知"对方在通话中"。
-        这里按"真正还挂着这间房的在线客户端数"兜底。
+        指针丢了、连接半死、relay 重启把通话态丢了而客户端还指着它 ——
+        任何一种都会留下"幽灵通话"：实际上没人，别人点他却被回「对方在通话中」。
+        这里按"真正还挂着这通电话的在线客户端数"兜底。
         """
-        for room in list(self.rooms.values()):
+        for pair in list(self.pairs.values()):
+            if not pair.active:
+                continue
             live = [
                 cid
-                for cid in room.members
-                if (c := self.clients.get(cid)) is not None and c.online and c.room == room.id
+                for cid in pair.members
+                if (c := self.clients.get(cid)) is not None and c.online and c.room == pair.id
             ]
             if len(live) >= 2:
                 continue
             if len(live) == 1:
                 # 一端在、一端不在：进入宽限，让在的人看到倒计时。
-                if room.id in self._room_timers:
+                if pair.id in self._grace_timers:
                     continue
-                room.state = "half"
+                pair.state = "half"
                 await self._send_to_client(
                     live[0],
-                    {"type": "ROOM_PEER_GONE", "room": room.id, "grace": ROOM_GRACE_SECONDS},
+                    {"type": "ROOM_PEER_GONE", "room": pair.id, "grace": ROOM_GRACE_SECONDS},
                 )
-                self._schedule_room_grace(room.id)
+                self._schedule_grace(pair.id)
                 await self.broadcast_clients()
                 continue
-            # 一个人都没有：房间已经没有意义，宽限一次后关掉（重启恢复的房间走这里）。
-            if room.id in self._room_timers:
+            # 一个人都没有：宽限一次后结束通话（重启恢复/半死连接走这里）。
+            if pair.id in self._grace_timers:
                 continue
-            room.state = "half"
-            self._schedule_room_grace(room.id)
+            pair.state = "half"
+            self._schedule_grace(pair.id)
 
     async def _room_sweep(self) -> None:
         while True:
@@ -856,36 +907,38 @@ class Relay:
                 LOG.warning("房间巡检失败：%s", exc)
 
     async def _resume_room(self, client: Client) -> None:
-        """重连回一个还活着的房间：取消宽限计时，通知对方"他回来了"。
+        """重连回一通还活着的电话：取消宽限计时，通知对方"他回来了"。
 
-        房间是按 client id 记住成员的，而 client 对象在最后一条连接断开时会被删掉，
-        所以重连必须靠 room.members 反查回来 —— 这也正是"断网重连不掉线"的实现位置。
+        client 对象在最后一条连接断开时会被删掉，所以重连必须靠 pair.members 反查 ——
+        这也正是"断网重连不掉线"的实现位置。
         """
         if not client.id:
             return
-        for room in self.rooms.values():
-            if client.id not in room.members:
+        for pair in self.pairs.values():
+            if not pair.active or client.id not in pair.members:
                 continue
-            client.room = room.id
-            timer = self._room_timers.pop(room.id, None)
+            client.room = pair.id
+            client.pair = pair.id
+            timer = self._grace_timers.pop(pair.id, None)
             if timer is not None:
                 timer.cancel()
-            peer_id = self._peer_of(room, client.id)
+            peer_id = self._peer_of(pair, client.id)
             peer = self.clients.get(peer_id)
-            if room.state == "half":
-                room.state = "open"
+            if pair.state == "half":
+                pair.state = "open"
                 await self._send_to_client(
-                    peer_id, {"type": "ROOM_PEER_BACK", "room": room.id}
+                    peer_id, {"type": "ROOM_PEER_BACK", "room": pair.id}
                 )
-                LOG.info("房间 %s 成员 %s 重连，宽限取消", room.id, client.id[:8])
-            # 回来的这一端也要知道自己还在房间里，否则界面会停在列表上，
-            # 而房间其实已经把它算成成员了 —— 那种错位最难查。
+                LOG.info("通话 %s 成员 %s 重连，宽限取消", pair.id, client.id[:8])
+            # 回来的这一端也要知道自己还在通话里，否则界面会停在列表上，
+            # 而服务端其实已经把它算成成员了 —— 那种错位最难查。
             await self._send_to_client(
                 client.id,
                 {
                     "type": "ROOM_OPEN",
-                    "room": room.id,
-                    "members": room.members,
+                    "room": pair.id,
+                    "members": pair.members,
+                    "pair": pair.id,
                     "peer": {
                         "client": peer_id,
                         "name": peer.name if peer else "",
@@ -899,17 +952,17 @@ class Relay:
             return
 
     async def _handle_ctl_password(self, ws: Any, client: Client, msg: Dict[str, Any]) -> None:
-        """客户端上报自己的通话密码。只存哈希，明文不出本机。
+        """客户端上报自己的密码**哈希**。relay 不算哈希、不见明文。
 
-        密码是"别人进来要过的门"，不是本机登录：所以改密码不需要旧密码，
-        能操作这个客户端就等于能改它。
+        PBKDF2 是故意慢的算法：放在只有 2 vCPU 的 relay 上跑等于给每次配对
+        加一次 CPU 尖峰。哈希在客户端算（发的是 target 的 salt），relay 只做定长比较。
         """
-        raw = str(msg.get("password") or "")
-        if len(raw) < PASSWORD_MIN:
-            await self._error(ws, "password_short", f"密码至少 {PASSWORD_MIN} 位")
+        digest = str(msg.get("hash") or "").strip().lower()
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            await self._error(ws, "password_bad_hash", "客户端算出的哈希格式不对，请升级客户端")
             return
-        client.pw_hash = self._pw_hash(client.id, raw)
-        client.pw_default = raw == DEFAULT_PASSWORD
+        client.pw_hash = digest
+        client.pw_default = bool(msg.get("default"))
         await self.send_json(ws, {"type": "PASSWORD_SET", "default": client.pw_default})
         # 列表上的「默认密码」标记要跟着变
         await self.broadcast_clients()
@@ -958,11 +1011,10 @@ class Relay:
     async def _handle_room_join(self, ws: Any, client: Client, msg: Dict[str, Any]) -> None:
         """密码对了就建房 —— 中间不再有"对方同意"这一步。
 
-        对方不需要在场操作，但**必须在线**：房间是两条活连接之间的耦合，
-        给一个已经下线的人建房没有意义。
+        对方不需要在场操作，但**必须在线**：通话是两条活连接之间的耦合，
+        给一个已经下线的人建通话没有意义。
         """
         target = str(msg.get("to") or "").strip()
-        raw = str(msg.get("password") or "")
         if not client.id:
             await self._error(ws, "need_client", "连接需要客户端身份")
             return
@@ -972,7 +1024,7 @@ class Relay:
         if target == client.id:
             await self._error(ws, "self", "不能连自己")
             return
-        if self._client_room(client.id) is not None:
+        if self._client_call(client.id) is not None:
             await self._error(ws, "busy", "你已经在通话中，先离开再说")
             return
         peer = self.clients.get(target)
@@ -986,18 +1038,12 @@ class Relay:
         if not peer.pw_hash:
             await self._error(ws, "no_password", "对方还没上报密码（对方客户端版本太旧）")
             return
-        if not secrets.compare_digest(self._pw_hash(target, raw), peer.pw_hash):
+        digest = str(msg.get("hash") or "").strip().lower()
+        if len(digest) != 64 or not secrets.compare_digest(digest, peer.pw_hash):
             LOG.info("密码不匹配：%s -> %s", client.id[:8], target[:8])
             await self._error(ws, "bad_password", "密码不对")
             return
-        await self._open_room(client.id, target)
-
-    @staticmethod
-    def _pw_hash(client_id: str, password: str) -> str:
-        """PBKDF2-SHA256，salt 用 client id（固定，不需要另存）。"""
-        return hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), client_id.encode("utf-8"), PASSWORD_ROUNDS
-        ).hex()
+        await self._open_call(client.id, target)
 
     async def _error(self, ws: Any, code: str, message: str) -> None:
         await self.send_json(ws, {"type": "ERROR", "code": code, "message": message})
@@ -1043,42 +1089,27 @@ class Relay:
             await self.send_json(ws, payload)
 
     def decorate_sessions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """广播前给每一行补上 owner：客户端靠它分清哪个终端是自己开的。
+        """广播前给每一行补上 owner / title / pair。
 
-        没有 owner 的会话（归属机制上线前建的、或 relay 重启把表弄丢）在这里
-        一次性认给默认认领者并落盘。不这么做的话，两端都说"不是我的"，
-        同一个终端会同时挂两个「共享」标 —— 标签就失去了唯一性。
-
-        **房间里的会话不参与认领**：它们的可见性由 room 决定，owner 必须是空。
-        漏了这一句，房间里的终端会被"认领"成默认认领者的私有终端，
-        也就把小黑屋的东西写到了某张桌面上。
+        owner：谁开的（客户端用来标「自己共享 / 对方共享」）。
+        pair：父键，客户端给配对桌面分桶用。
+        这里不再做任何"认领"：归属只来自创建端，不为无主会话编造主人。
         """
         rows = []
-        claimed = False
         for item in payload.get("sessions") or []:
             if isinstance(item, dict):
                 sid = str(item.get("session_id") or "")
                 session = self.sessions.get(sid) if sid else None
-                if session is not None and session.room:
-                    rows.append({**item, "owner": "", "title": session.title})
-                    continue
-                owner = session.owner if session is not None else ""
-                # 认领必须同时满足「我是主窗口」和「这台机器是我的宿主」。
-                # 只看前者的话，A 机器上的孤儿终端会被记到 B 机器的主窗口名下，
-                # 然后被 B 的客户端当成自己的终端显示出来 —— 跨机器串台就是这么来的。
-                if not owner and sid and self.default_claimant:
-                    session = self._ensure_session(sid)
-                    if self._claimant_hosts(session):
-                        session.owner = self.default_claimant
-                        session.claimed = True
-                        owner = session.owner
-                        claimed = True
-                        LOG.info("无主会话认领 sid=%s -> %s", sid[:8], owner[:8])
-                rows.append({**item, "owner": owner, "title": session.title if session else ""})
+                rows.append(
+                    {
+                        **item,
+                        "owner": session.owner if session is not None else "",
+                        "title": session.title if session is not None else "",
+                        "pair": session.pair if session is not None else "",
+                    }
+                )
             else:
                 rows.append(item)
-        if claimed:
-            self._save_state()
         return {**payload, "sessions": rows}
 
     async def broadcast_nodes(self) -> None:
@@ -1103,9 +1134,7 @@ class Relay:
             if not client.id:
                 continue
             node = self.nodes.get(client.host) if client.host else None
-            # 卡片上写的是「这个客户端自己的终端数」，不是整台机器上有多少：
-            # 一张桌面一套终端，数别人的会让两个客户端都显示同一个大数字。
-            # 房间里的终端不算进任何人的卡片 —— 它们属于房间，不属于某张桌面。
+            # 卡片上写的是「这个客户端自己的终端数」，不是整台机器上有多少。
             alive = (
                 {
                     str(row.get("session_id") or "")
@@ -1115,9 +1144,9 @@ class Relay:
                 if node
                 else set()
             )
-            # 走 _client_room 而不是 self.rooms.get：指针失效时这里要能就地清掉，
+            # 走 _client_call 而不是 self.pairs.get：指针失效时就地清掉，
             # 否则卡片显示空闲、实际却谁也进不来。
-            room = self._client_room(client.id)
+            room = self._client_call(client.id)
             out.append(
                 {
                     "client": client.id,
@@ -1141,29 +1170,17 @@ class Relay:
                     "sessions": sum(
                         1
                         for sid, session in self.sessions.items()
-                        if session.owner == client.id and not session.room and sid in alive
+                        if session.owner == client.id and sid in alive
                     ),
+                    # 配对是长期关系：外面的人只知道"这家伙有搭子"，不知道是谁。
+                    # 本人那一行由客户端按 pair id 自己取对方名字，relay 不漏成员名单。
+                    "paired": bool(client.pair),
                 }
             )
         return out
 
-    def pairs_summary(self) -> List[Dict[str, Any]]:
-        """历史接口，返回空表。
-
-        以前这里把"谁进了谁"广播给所有人 —— 等于把小黑屋的门牌挂出来。
-        配对关系现在只通过 `ROOM_OPEN` 定向告诉房间内的两个人，
-        对外一律不可见。保留这个函数只为不破坏旧客户端对 `pairs` 字段的解析。
-        """
-        return []
-
     async def broadcast_clients(self) -> None:
-        await self.broadcast_ctls(
-            {
-                "type": "CLIENTS",
-                "clients": self.clients_summary(),
-                "pairs": self.pairs_summary(),
-            }
-        )
+        await self.broadcast_ctls({"type": "CLIENTS", "clients": self.clients_summary()})
 
     def _apply_resize_to_lists(self, sid: str, cols: int, rows: int) -> None:
         """创建端改了窗口：把新尺寸写回缓存列表。
@@ -1278,6 +1295,7 @@ class Relay:
                         session.node = node_id
                 elif kind == "SESSION_LIST":
                     dirty = False
+                    alive: set = set()
                     for item in msg.get("sessions") or []:
                         if not isinstance(item, dict):
                             continue
@@ -1285,6 +1303,7 @@ class Relay:
                         token = str(item.get("data_token") or "")
                         if not sid:
                             continue
+                        alive.add(sid)
                         session = self._ensure_session(sid)
                         if token:
                             session.token = token
@@ -1296,13 +1315,26 @@ class Relay:
                             idx = item.get("index")
                             if isinstance(idx, int) and idx > 0:
                                 session.index = idx
-                                if idx > self.seq:
-                                    self.seq = idx
                             else:
-                                session.index = self.next_index(self._session_scope(session))
+                                session.index = self._next_index(session)
                             dirty = True
                         item["index"] = session.index
                         LOG.debug("列表定号 sid=%s index=%s", sid[:8], session.index)
+                    # 宿主不再报的会话要摘掉：配对域的终端不随房间销毁，没人清就会一直挂在
+                    # 两边桌面上，送进去的 SESSION_CREATE 也只会打到空气里。
+                    # 只在**连续两次**缺席时才摘 —— agent 重连中途可能先报半份列表。
+                    for sid, session in list(self.sessions.items()):
+                        if session.node != node_id or sid in alive:
+                            node.missing.pop(sid, None)
+                            continue
+                        misses = node.missing.get(sid, 0) + 1
+                        node.missing[sid] = misses
+                        if misses < 2:
+                            continue
+                        node.missing.pop(sid, None)
+                        await self._retire_session(session, "stale")
+                        LOG.info("宿主不再报会话 %s，作废", sid[:8])
+                        dirty = True
                     # 新定下来的编号要落盘，否则 relay 重启后又从 1 数起。
                     if dirty:
                         self._save_state()
@@ -1352,19 +1384,6 @@ class Relay:
 
         client = self._ensure_client(ws, client_id, client_name, host_hint)
 
-        # 谁是「无主会话」的主人：优先主窗口（默认数据目录，primary=1）。
-        # 副本窗口即使先连上，也只是临时拿着，主窗口一连上就整体移交，
-        # 这样不会因为启动顺序不同而让同一台终端换主人。
-        primary = ((query.get("primary") or [""])[0] or "") == "1"
-        if client_id:
-            if primary and (not self.default_claimant or not self.claimant_primary):
-                self.claimant_primary = True
-                self._promote_claimant(client_id)
-            elif not self.default_claimant:
-                self.default_claimant = client_id
-                self._save_state()
-                LOG.info("默认认领者设为 %s（副本窗口）", client_id[:8])
-
         LOG.info(
             "ctl 上线 %s（当前 %d 条连接，client=%s）",
             ws.remote_address,
@@ -1380,7 +1399,14 @@ class Relay:
                 "agent_online": any(n.ws is not None for n in self.nodes.values()),
                 "nodes": [n.summary() for n in self.nodes.values()],
                 "clients": self.clients_summary(),
-                "pairs": self.pairs_summary(),
+                # 客户端自己的配对关系：即使这次没在通话，桌面上也要按配对分桶
+                # 把标签接回来（终端挂在配对号下，通话只是它的一个状态）。
+                "pair": {
+                    "id": client.pair,
+                    "peer": self._peer_of_pair(client.pair, client.id),
+                }
+                if client.pair
+                else None,
                 "server_time": int(time.time()),
                 "version": "1.4.0",
             },
@@ -1388,16 +1414,16 @@ class Relay:
         # 先把各节点缓存的会话列表直接甩给新控制端 —— 它要在几百毫秒内知道
         # 每台机器上已经有谁在开终端，才不会急着自己新建一个。
         #
-        # 注意这里必须逐行过滤：这是 client 刚连上、还没进任何房间的时刻，
-        # 直接把 node.last_list 原样发出去，等于把别人房间里的终端编号告诉他。
+        # 注意这里必须逐行过滤：这是 client 刚连上的时刻，
+        # 直接把 node.last_list 原样发出去，等于把别人配对的终端告诉他。
         await self._push_session_lists(client.id, ws)
         # 再让每个节点补发一次权威列表（缓存可能过期：刚关/刚建）。
         for node in self.nodes.values():
             if node.ws is not None:
                 await self.send_json(node.ws, {"type": "CTL_ONLINE"})
 
-        # 重连回来的可能正处在一个"等它回来"的房间里 —— 在 HELLO 之后把房间接上，
-        # 顺序不能反：客户端要先认识自己是谁、有哪些客户端，再收到"你还在房间里"。
+        # 重连回来的可能正处在一通"等它回来"的电话里 —— 在 HELLO 之后把通话接上，
+        # 顺序不能反：客户端要先认识自己是谁、有哪些客户端，再收到"你还在通话里"。
         await self._resume_room(client)
 
         try:
@@ -1442,30 +1468,15 @@ class Relay:
             return
 
         if msg_type == "ROOM_LEAVE":
-            room = self._client_room(client.id)
-            if room is None:
+            pair = self._client_call(client.id)
+            if pair is None:
                 await self._error(ws, "no_room", "你不在通话中")
                 return
-            await self._close_room(room.id, "left", by=client.id)
+            await self._close_call(pair.id, "left", by=client.id)
             return
 
-        if msg_type in ("CTL_PAIR", "CTL_UNPAIR"):
-            # 老的单向配对已下线：A 点一下就把自己塞进 B 的桌面，正是"小黑屋"要防的事。
-            # 保留解析只为给老客户端一句能看懂的话，不再产生任何房间。
-            await self._error(
-                ws,
-                "pair_removed",
-                "配对已改成密码匹配（ROOM_JOIN + password），请升级客户端",
-            )
-            return
-
-        if msg_type in ("ROOM_INVITE", "ROOM_ACCEPT", "ROOM_DECLINE"):
-            # 邀请/同意那一步已经删了：现在点进去输密码直接建房。
-            await self._error(
-                ws,
-                "invite_removed",
-                "配对已改成密码匹配（点设备后输密码），请升级客户端",
-            )
+        if msg_type == "PAIR_UNPAIR":
+            await self._handle_unpair(ws, client, msg)
             return
 
         if msg_type == "CTL_LEAVE":
@@ -1524,35 +1535,27 @@ class Relay:
             # 补发一遍 SESSION_CREATE，重新发号会让同一个终端在两台机器上
             # 显示成两个不同的编号。
             session = self._ensure_session(sid) if sid else None
-            # 房间里没有"私有终端"这回事：房间里开的每一条都双方可见、
-            # 共用 `room:<id>` 一套编号，两端列表与顺序才会完全一致。
-            # 「开在谁的机器上」只影响 PTY 跑在哪 + 标签怎么标（自己共享 / 对方共享）。
-            # 老客户端可能还带 private 字段，这里一律忽略。
-            scope_room = client.room or ""
-            # 编号落在哪个可见域：房间里算房间的，房间外算创建者的。
-            scope = self.scope_key(scope_room, "" if scope_room else (client.id or ""))
-            if session is not None and session.index:
-                msg["index"] = session.index
-            else:
-                msg["index"] = self.next_index(scope)
-                if session is not None:
-                    session.index = msg["index"]
             if session is not None:
                 session.node = node.id
                 if token:
                     session.token = token
-                # 两个可见域：房间里的终端双方平等可见，其余挂在创建者名下（私有域）。
-                # 以前这里是"我在别人桌面里开，就归对方"，那是单向配对时代的产物：
-                # 归属权是关系，不是所有权，房间模型下由 ROOM 字段表达。
-                if client.room:
-                    session.room = client.room
-                    session.owner = ""
-                    room = self.rooms.get(client.room)
-                    if room is not None:
-                        room.sessions.add(sid)
-                elif client.id and not session.owner:
-                    session.room = ""
+                # 归属只记「谁开的」；父键挂上这段配对，渲染层按它分桶。
+                if client.id and not session.owner:
                     session.owner = client.id
+                if client.pair:
+                    session.pair = client.pair
+            # 编号由创建端给（它自己数自己那批，两端看到的号才对得上）。
+            # relay 只在没给/非法时兜底 max+1（要先有 owner/pair，兜底才数得对）。
+            if session is not None and session.index:
+                msg["index"] = session.index
+            else:
+                want = msg.get("index")
+                if isinstance(want, int) and want > 0:
+                    if session is not None:
+                        session.index = want
+                elif session is not None:
+                    session.index = self._next_index(session)
+                msg["index"] = session.index if session is not None else 0
             self.stats["sessions_opened"] += 1
             # 新建的会话带上了归属与编号，立刻落盘。
             self._save_state()
@@ -1600,11 +1603,6 @@ class Relay:
                     # 有人主动点了 ×：从缓存里摘掉，并告诉所有控制端"这是关掉的，
                     # 不是断了" —— 他们要把标签留成灰色，而不是继续当活着。
                     self._drop_from_lists(sid)
-                    session = self.sessions.get(sid)
-                    if session is not None and session.room:
-                        room = self.rooms.get(session.room)
-                        if room is not None:
-                            room.sessions.discard(sid)
                     await self.broadcast_ctls(
                         {
                             "type": "SESSION_CLOSED",
@@ -1633,7 +1631,7 @@ class Relay:
             return
 
         gone = client.id
-        room = self._client_room(gone) if gone else None
+        room = self._client_call(gone) if gone else None
         self.clients.pop(client.id, None)
         LOG.info("ctl 下线 %s（剩 %d 条连接）", ws.remote_address, len(self.by_ws))
         # 在线列表就是"此刻连着 wss 的客户端"，走了立刻从列表里消失
@@ -1650,7 +1648,7 @@ class Relay:
                     "grace": ROOM_GRACE_SECONDS,
                 },
             )
-            self._schedule_room_grace(room.id)
+            self._schedule_grace(room.id)
             await self.broadcast_clients()
 
         if not self.by_ws:
@@ -1658,54 +1656,22 @@ class Relay:
                 if node.ws is not None:
                     await self.send_json(node.ws, {"type": "CTL_OFFLINE"})
 
-    @staticmethod
-    def scope_key(room: str, owner: str) -> str:
-        """编号的作用域：房间一间一套，私有桌面一人一套。"""
-        if room:
-            return f"room:{room}"
-        if owner:
-            return f"owner:{owner}"
-        return ""
+    def _next_index(self, session: Session) -> int:
+        """兜底编号：同一段配对（没配对就同一个 owner）里现有最大号 + 1。
 
-    def _session_scope(self, session: Session) -> str:
-        return self.scope_key(session.room, session.owner)
-
-    def next_index(self, scope: str = "") -> int:
-        """分配下一个编号 —— 按可见域各数各的。
-
-        以前只有一个全局 seq：编号一路累加到 50，新配对进房间后还接着往下数，
-        用户看到的是「刚开的终端为什么是 50」。现在房间里从 1 数，私有桌面也从 1 数。
-
-        relay 重启后计数表可能没落盘，所以先把同域已有会话的最大编号捞回来，
-        否则新会话会和旧会话撞号。
+        正常路径上编号由创建端给；这里只处理"客户端没给"的边角情况。
+        会话数上限 32，扫一遍代价可以忽略，不额外维护计数器。
         """
-        if not scope:
-            # 认不出作用域（老协议、宿主自报而没有归属的会话）：退回全局计数。
-            known = [self.seq, *(s.index for s in self.sessions.values())]
-            for node in self.nodes.values():
-                for item in (node.last_list or {}).get("sessions") or []:
-                    idx = item.get("index")
-                    if isinstance(idx, int):
-                        known.append(idx)
-            self.seq = max(known) + 1
-            return self.seq
-        # 只数「宿主还在报」的会话：状态文件里躺着的死会话不该把新终端的编号顶高。
-        alive = {
-            str((row or {}).get("session_id") or "")
-            for node in self.nodes.values()
-            for row in ((node.last_list or {}).get("sessions") or [])
-        }
-        known = [self.scope_seq.get(scope, 0)]
-        known.extend(
-            s.index
-            for s in self.sessions.values()
-            if s.index
-            and self._session_scope(s) == scope
-            and (not alive or s.id in alive)
-        )
-        value = max(known) + 1
-        self.scope_seq[scope] = value
-        return value
+        peers = [
+            other.index
+            for other in self.sessions.values()
+            if other.index
+            and (
+                (session.pair and other.pair == session.pair)
+                or (not session.pair and other.owner == session.owner)
+            )
+        ]
+        return (max(peers) if peers else 0) + 1
 
     def resolve_node(self, msg: Dict[str, Any]) -> Optional[Node]:
         """决定这条信令该发给哪个节点。

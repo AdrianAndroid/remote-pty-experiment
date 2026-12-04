@@ -131,6 +131,12 @@ code {
  * 整条侧栏/顶栏设成 drag 时，左上角那 120×38 也归拖拽区管：
  * 点红 X 会被当成"开始拖窗口"（点不动），在那块拖动还会和原生按钮抢事件（窗体抖）。
  * 所以给三个会盖住红绿灯的容器各挖一块 no-drag，其余部分仍可拖。
+ *
+ * 注意（踩过）：Chromium 算拖拽区是「所有 drag 矩形 - 所有 no-drag 矩形」，
+ * **不看层级**。所以 no-drag 的祖先会把子元素的 drag 整块抹掉 ——
+ * 曾经为了"只让品牌行能拖"，把 .sidebar 设成 no-drag、只给 .sidebar__head 设 drag，
+ * 结果 head 落在 .sidebar 的 no-drag 矩形里，drag 被减没了，整个窗口拖不动。
+ * 拖拽区永远设在外层，交互控件（按钮/标签/列表）逐个标 no-drag。
  */
 .sidebar,
 .devices__head,
@@ -159,10 +165,12 @@ code {
   border-right: 1px solid var(--line);
   /* 给 macOS 红绿灯留位 */
   padding-top: 38px;
-  -webkit-app-region: no-drag;
+  /* 整条侧栏可拖（红绿灯那 120×38 已由 ::before 挖掉），
+     下面所有能点的东西逐个 no-drag。 */
+  -webkit-app-region: drag;
 }
 
-/* 拖窗口的把手放在品牌这一行，不再让整条侧栏都是拖拽区。 */
+/* 品牌行里的收起按钮：拖拽区里的按钮必须自己挖出来，否则点不动。 */
 .sidebar__head .iconbtn,
 .sidebar__head button {
   -webkit-app-region: no-drag;
@@ -191,7 +199,6 @@ code {
   justify-content: space-between;
   gap: 6px;
   padding: 0 10px 10px;
-  -webkit-app-region: drag;
 }
 
 .sidebar__brand {
@@ -1046,6 +1053,32 @@ code {
 .devicecard__badge--call {
   background: rgba(255, 196, 92, 0.16);
   color: #ffc45c;
+}
+
+/* 已配对：不是"正在通话"，是"这两个人是搭子"，所以用绿色而不是黄色 */
+.devicecard__badge--pair {
+  background: rgba(110, 207, 143, 0.16);
+  color: #6ecf8f;
+}
+
+.devicecard__badge--off {
+  background: rgba(148, 156, 176, 0.16);
+  color: var(--text-faint);
+}
+
+/* 常驻的配对卡：一眼看出「这段关系还在」，点进去看里面保留下来的终端 */
+.devicecard--pair {
+  border-color: rgba(110, 207, 143, 0.35);
+  background: #151a20;
+}
+
+.modebtn--unpair {
+  color: #ffc45c;
+}
+
+.modebtn__dot--warn {
+  background: #ffc45c;
+  box-shadow: 0 0 6px #ffc45c66;
 }
 
 /* 「在输密码配对」的框：一对一房间的门。密码对就进，没有确认环节 */

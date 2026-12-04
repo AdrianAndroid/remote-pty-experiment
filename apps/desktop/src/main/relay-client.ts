@@ -98,10 +98,10 @@ import { join } from 'node:path'
 import { app } from 'electron'
 import WebSocket from 'ws'
 import type {
-  ClientInfo, JoinResult, NodeInfo, PasswordInfo, RelayConfig, RelayStatus, RoomView
+  ClientInfo, JoinResult, NodeInfo, PairView, PasswordInfo, RelayConfig, RelayStatus, RoomView
 } from '../shared/ipc'
 import type { SessionState } from '../shared/protocol'
-import { DEFAULT_PASSWORD, loadPassword, savePassword } from './password'
+import { DEFAULT_PASSWORD, loadPassword, passwordDigest, savePassword } from './password'
 import { getProfile } from './profile'
 
 interface RemoteSession {
@@ -121,6 +121,8 @@ interface RemoteSession {
   node: string
   /** 这个 PTY 属于哪个客户端（谁的桌面）：界面按它分桌面，各看各的 */
   owner: string
+  /** 配对 id：非空 = 拥有它的人现在配着对（配对桌面靠它分桶） */
+  pair: string
   /** relay 给定的编号（房间一套、私有桌面一套）。0 = 还没定号。 */
   index: number
   /** 用户起的名字（空 = 没改过，界面用「终端 N」）。由 relay 保管，两端一致。 */
@@ -149,7 +151,8 @@ export interface RelayHandlers {
     index: number,
     node: string,
     owner: string,
-    title: string
+    title: string,
+    pair: string
   ): void
   onError(code: string, message: string): void
   /** 会话归属变了（relay 告诉了我们谁是主人，或者别的窗口关了它）。 */
@@ -166,6 +169,8 @@ export interface RelayHandlers {
   onRemoved(leafId: string): void
   /** 房间关了（对方离开 / 我主动离开 / 宽限超时）：带原因、对方名字、是不是我走的。 */
   onRoomClosed(reason: string, peerName: string, byMe: boolean): void
+  /** 配对被解除（自己或对方点的）：配对桌面关掉，终端各回各家。 */
+  onPairClosed(pair: string, byMe: boolean): void
 }
 
 const CONNECT_TIMEOUT = 12_000
@@ -243,6 +248,10 @@ export class RelayClient {
    * 不等于要把所有机器上的所有终端都镜像过来。
    */
   private activeNode: string | null = null
+  /** 我和谁的持久配对（relay 说我配着就有）：配对桌面靠它分桶。 */
+  private pair: PairView | null = null
+  /** 现在是不是停在「配对桌面」：不进通话也能看配对终端。 */
+  private pairOpen = false
   /** 各节点最近一次上报的会话列表。没进入设备也记着，点进去立刻能挂上。 */
   private readonly lastLists = new Map<string, unknown[]>()
   private manualClose = false
@@ -272,6 +281,8 @@ export class RelayClient {
       clientId: this.clientId,
       clients: this.clients,
       room: this.room,
+      pair: this.pair,
+      pairOpen: this.pairOpen,
       passwordIsDefault: this.passwordIsDefault
     }
   }
@@ -287,6 +298,8 @@ export class RelayClient {
       clientId: this.clientId,
       clients: this.clients,
       room: this.room,
+      pair: this.pair,
+      pairOpen: this.pairOpen,
       passwordIsDefault: this.passwordIsDefault,
       message
     })
@@ -412,12 +425,81 @@ export class RelayClient {
     return this.activeNode
   }
 
+  /** relay 说我和谁配着对：卡片、分桶、退出配对桌面全靠它。 */
+  private applyPair(raw: unknown): void {
+    const payload = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null
+    const id = payload ? String(payload.id ?? '') : ''
+    if (!id) {
+      this.pair = null
+      if (this.pairOpen) this.exitPairLocal()
+      return
+    }
+    const peer = (payload?.peer ?? {}) as Record<string, unknown>
+    this.pair = {
+      id,
+      peer: {
+        client: String(peer.client ?? ''),
+        name: String(peer.name ?? ''),
+        host: peer.host ? String(peer.host) : ''
+      },
+      peerOnline: peer.online === undefined ? undefined : Boolean(peer.online)
+    }
+  }
+
+  /**
+   * 进「配对桌面」：不进通话也能看这段配对下的终端。
+   *
+   * 这是「关房不抛弃」的落点：房间散了、对方离线了，这块桌面仍然在，
+   * 里面是两个人一起开过的终端。
+   */
+  async openPair(): Promise<boolean> {
+    if (!this.pair) return false
+    this.clearRoomResumeCheck()
+    this.room = null
+    this.activeNode = null
+    this.pairOpen = true
+    // 留下的继续用，别人的摘掉（数据通道跟着关）。
+    this.dropSessions((session) => session.pair === this.pair?.id)
+    this.resyncSessions()
+    this.setStatus(this.phase)
+    return true
+  }
+
+  async closePair(): Promise<void> {
+    if (!this.pairOpen) return
+    this.exitPairLocal()
+    this.setStatus(this.phase)
+  }
+
+  private enterPairLocal(): void {
+    if (!this.pair) return
+    this.pairOpen = true
+    this.activeNode = null
+    this.resyncSessions()
+  }
+
+  private exitPairLocal(): void {
+    this.pairOpen = false
+    this.dropAllSessions()
+  }
+
+  /** 解除配对：关系结束，配对域的终端各回创建者桌面。 */
+  async unpair(): Promise<JoinResult> {
+    if (this.phase !== 'online') return { ok: false, message: '尚未连接 relay' }
+    if (!this.pair) return { ok: false, message: '当前没有配对' }
+    this.sendSignal({ type: 'PAIR_UNPAIR', pair: this.pair.id })
+    return { ok: true }
+  }
+
   /** 进入房间的观看范围：房间覆盖双方宿主，两个人都能看房间里全部终端。 */
   private enterRoom(room: RoomView): void {
     this.clearRoomResumeCheck()
     this.activeNode = null
     this.room = room
-    this.dropAllSessions()
+    this.pairOpen = false
+    // 这段配对下的终端继续挂着（房间和配对是同一批终端），别的可见域清掉。
+    const pairId = room.pairId ?? this.pair?.id ?? ''
+    this.dropSessions((session) => !!pairId && session.pair === pairId)
     // 房间里可能已经有终端（对方在我掉线期间开的）：主动要一遍，别等下次变更。
     this.resyncSessions()
     this.setStatus(this.phase)
@@ -453,12 +535,19 @@ export class RelayClient {
   private leaveRoomLocal(): void {
     this.clearRoomResumeCheck()
     this.room = null
-    this.dropAllSessions()
+    // 配对域的终端不随房间消失：它们的可见域是 pair，不是 room。
+    this.dropSessions((session) => !session.pair)
     this.setStatus(this.phase)
   }
 
   private dropAllSessions(): void {
+    this.dropSessions()
+  }
+
+  /** 摘掉本地会话表；keep 返回 true 的留下（配对域切桌面时用）。 */
+  private dropSessions(keep?: (session: RemoteSession) => boolean): void {
     for (const session of [...this.sessions.values()]) {
+      if (keep?.(session)) continue
       this.closeData(session)
       this.sessions.delete(session.leafId)
       this.bySessionId.delete(session.sessionId)
@@ -484,7 +573,8 @@ export class RelayClient {
     }
     if (!password) return { ok: false, code: 'empty', message: '请输入对方的通话密码' }
     this.joiningPeer = clientId
-    this.sendSignal({ type: 'ROOM_JOIN', to: clientId, password })
+    // 哈希在本地算：relay 只有 2 vCPU，PBKDF2 放在那儿等于每次配对一次 CPU 尖峰。
+    this.sendSignal({ type: 'ROOM_JOIN', to: clientId, hash: passwordDigest(password, clientId) })
     return { ok: true }
   }
 
@@ -548,10 +638,14 @@ export class RelayClient {
     return { ok: true }
   }
 
-  /** 把密码报给 relay（连上就报，改完再报一次）。relay 只存哈希。 */
+  /** 把密码**哈希**报给 relay（连上就报，改完再报一次）。relay 只存、只比对。 */
   private syncPassword(): void {
     if (!this.password) return
-    this.sendSignal({ type: 'CTL_PASSWORD', password: this.password })
+    this.sendSignal({
+      type: 'CTL_PASSWORD',
+      hash: passwordDigest(this.password, this.clientId),
+      default: this.password === DEFAULT_PASSWORD
+    })
   }
 
   /** 主动离开：relay 会同时关掉对方那头，两个人一起回列表。 */
@@ -833,6 +927,8 @@ export class RelayClient {
         this.setStatus('online')
         this.backoff = 600
         if (this.hostNode) this.claimHost(this.hostNode)
+        // 配对关系比连接长命：relay 每次握手都告诉我和谁配着，配对桌面靠它分桶。
+        this.applyPair(msg.pair)
         // 每次握手都重报：relay 重启后只存内存，不重报就没人能连进来。
         this.syncPassword()
         // 重连后如果还在房间里，relay 会补一条 ROOM_OPEN(resumed) —— 房间是它的状态，
@@ -979,9 +1075,13 @@ export class RelayClient {
             host: peer.host ? String(peer.host) : ''
           },
           phase: 'open',
-          initiator: this.joiningPeer === String(peer.client ?? '')
+          initiator: this.joiningPeer === String(peer.client ?? ''),
+          pairId: msg.pair ? String(msg.pair) : undefined
         }
         this.joiningPeer = ''
+        if (room.pairId) {
+          this.applyPair({ id: room.pairId, peer: { ...peer, online: true } })
+        }
 
         this.enterRoom(room)
         break
@@ -989,11 +1089,28 @@ export class RelayClient {
 
       case 'ROOM_CLOSED': {
         const peerName = this.room?.peer.name ?? ''
+        const pairId = this.room?.pairId ?? this.pair?.id ?? ''
         const reason = String(msg.reason ?? 'left')
         // 走的是我自己还是对方：文案不一样（「你已离开」vs「某某离开了」）。
         const byMe = String(msg.by ?? '') === this.clientId
         this.leaveRoomLocal()
+        // 房间散了不等于配对散了：配对域里的终端还在，人别被踢回设备列表。
+        if (pairId && this.pair) this.enterPairLocal()
+        this.setStatus(this.phase)
         this.handlers.onRoomClosed(reason, peerName, byMe)
+        break
+      }
+
+      case 'PAIR_CLOSED': {
+        const pairId = String(msg.pair ?? '')
+        const byMe = String(msg.by ?? '') === this.clientId
+        if (this.pair?.id === pairId) this.pair = null
+        // 配对桌面没意义了：回设备列表，可见域变了，按新列表重新对表。
+        this.pairOpen = false
+        this.activeNode = null
+        this.dropAllSessions()
+        this.handlers.onPairClosed(pairId, byMe)
+        this.setStatus(this.phase)
         break
       }
 
@@ -1077,7 +1194,9 @@ export class RelayClient {
           data_token: session.dataToken,
           cols: session.cols,
           rows: session.rows,
-          target: session.node || undefined
+          target: session.node || undefined,
+          // relay 重启后重新定号：仍按配对作用域，别掉回私有桌面那套号。
+          scope: this.pair ? 'pair' : undefined
         })
       }
       this.openData(session)
@@ -1106,9 +1225,12 @@ export class RelayClient {
     // 房间：relay 已经按可见域逐行筛过，这里收到的就是我能看的，全部挂上。
     // 私有桌面：只挂我进入的那台机器。
     // 停在列表页（两样都没有）：只看不挂 —— 这也是启动时的状态。
+    const pairId = this.pairOpen ? (this.pair?.id ?? '') : ''
     const inScope = this.room
       ? true
-      : this.activeNode !== null && (!node || node === this.activeNode)
+      : pairId
+        ? true
+        : this.activeNode !== null && (!node || node === this.activeNode)
     if (!inScope) return
     const seen = new Set<string>()
     for (const item of raw) {
@@ -1121,9 +1243,13 @@ export class RelayClient {
       // 本端主动撤掉的镜像会话：PTY 还在，但这次别自动装回来。
       if (this.detached.has(sid)) continue
       const ownerId = String(entry.owner ?? '')
+      const entryPair = String(entry.pair ?? '')
+      // 配对桌面只看这段配对的终端；反过来，自己的桌面/房间里不混进配对域的。
+      if (pairId && entryPair !== pairId) continue
+      if (!this.room && !pairId && entryPair) continue
       // 服务端已经按可见域筛过，这里再挡一道：别人的私有终端不挂到我的桌面上。
       // 客户端不作为边界，但也不该把服务端一次误发变成界面上的「串台」。
-      if (!this.room && ownerId && ownerId !== this.clientId) continue
+      if (!this.room && !pairId && ownerId && ownerId !== this.clientId) continue
       const existing = this.bySessionId.get(sid)
       if (existing) {
         // data_token 变了（宿主重开过这条 PTY）：继续用旧 token 只会挂在一条
@@ -1189,7 +1315,8 @@ export class RelayClient {
         Number(entry.index ?? 0) || 0,
         node,
         ownerId,
-        String(entry.title ?? '')
+        String(entry.title ?? ''),
+        entryPair
       )
     }
 
@@ -1270,7 +1397,8 @@ export class RelayClient {
     index: number,
     node = '',
     ownerId = '',
-    title = ''
+    title = '',
+    pair = ''
   ): void {
     // 镜像会话直接用 sessionId 当 leafId：它本来就在全局唯一，不需要再造一个。
     const leafId = sessionId
@@ -1287,6 +1415,7 @@ export class RelayClient {
       pending: [],
       owned: this.isMine(sessionId, ownerId),
       owner: ownerId || this.clientId,
+      pair,
       node,
       index,
       title,
@@ -1308,7 +1437,8 @@ export class RelayClient {
       index,
       node,
       session.owner,
-      title
+      title,
+      session.pair
     )
     this.openData(session)
   }
@@ -1362,8 +1492,9 @@ export class RelayClient {
       dataTimer: null,
       pending: [],
       owned: true,
-      // 归属由 relay 决定：房间里的终端挂房间（owner 为空），房间外挂我自己。
-      owner: this.room ? '' : this.clientId,
+      // 归属由 relay 决定：配着对时挂配对域，否则挂我自己。
+      owner: this.clientId,
+      pair: this.pair?.id ?? '',
       node: nodeId,
       index: 0,
       title: '',
@@ -1385,7 +1516,10 @@ export class RelayClient {
       cols,
       rows,
       shell,
-      target: nodeId
+      target: nodeId,
+      // 终端属于宿主，但"两个人共看同一批"由配对决定：编号按配对统一，
+      // 关房不销毁。relay 只按这个标记决定作用域，不存它。
+      scope: this.pair ? 'pair' : undefined
     })
     this.openData(session)
 
