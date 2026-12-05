@@ -21,6 +21,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal } from '@xterm/xterm'
 import { installKeyPolicy } from '../lib/key-policy'
+import { registerTerminal, unregisterTerminal } from '../lib/terminal-registry'
 import { TERMINAL_OPTIONS } from '../lib/terminal-options'
 
 interface TerminalPaneProps {
@@ -156,6 +157,7 @@ export function TerminalPane({
 
     termRef.current = term
     fitRef.current = fit
+    registerTerminal(leafId, term)
 
     installKeyPolicy(term)
     term.onData((data) => window.rpty.write(leafId, data))
@@ -202,6 +204,7 @@ export function TerminalPane({
       window.removeEventListener('resize', schedule)
       if (pending) cancelAnimationFrame(pending)
       detachWebgl()
+      unregisterTerminal(leafId, term)
       term.dispose()
       termRef.current = null
       fitRef.current = null

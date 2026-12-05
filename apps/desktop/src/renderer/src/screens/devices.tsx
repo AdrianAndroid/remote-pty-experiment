@@ -12,7 +12,7 @@
  * 但不写跟谁在通话 —— 小黑屋不该在墙上挂牌子。
  */
 
-import type { ClientInfo, PairView } from '../../../shared/ipc'
+import type { ClientInfo, PairMemory, PairView } from '../../../shared/ipc'
 
 /**
  * 宿主系统标签。两台机器名字都叫 zhaojian 的时候（MacBook 与 Ubuntu 台式机），
@@ -55,6 +55,9 @@ interface DevicesScreenProps {
   pair?: PairView | null
   /** 进配对桌面：不进通话也能看这段配对下的终端 */
   onOpenPair?: () => void
+  /** 本机记着的上次配对（离开即解除配对，靠它一键恢复） */
+  pairMemory?: PairMemory | null
+  onRejoin?: () => void
 }
 
 export function DevicesScreen({
@@ -71,7 +74,9 @@ export function DevicesScreen({
   onReload,
   onOpenMine,
   pair,
-  onOpenPair
+  onOpenPair,
+  pairMemory,
+  onRejoin
 }: DevicesScreenProps): React.JSX.Element {
   // 「我」永远排第一，其余按"有宿主可进"优先
   const sorted = [...clients].sort((a, b) => {
@@ -79,7 +84,6 @@ export function DevicesScreen({
     if (selfDelta) return selfDelta
     return Number(Boolean(b.host)) - Number(Boolean(a.host))
   })
-
   return (
     <div className="devices">
       <header className="devices__head">
@@ -137,8 +141,8 @@ export function DevicesScreen({
           <>
             <h1>已配对</h1>
             <p className="devices__hint">
-              配对关系是长期的：这段配对下的终端关房不销毁、对方离线也还在，
-              两边桌面都看得到。不想继续就进配对桌面里点「解除配对」。
+              配对关系只在一段通话里有效：离开通话就结束，挂在上面的终端一起收掉。
+              配对信息会留在本机，下次连同一个客户端一键恢复。
             </p>
             <ul className="devices__list">
               <li>
@@ -170,6 +174,19 @@ export function DevicesScreen({
               </li>
             </ul>
           </>
+        )}
+
+        {pairMemory && onRejoin && (
+          <div className="devices__memory">
+            <span>
+              上次配对过 <strong>{pairMemory.name || pairMemory.client.slice(0, 8)}</strong>
+              {pairMemory.at ? ` · ${new Date(pairMemory.at).toLocaleString()}` : ''}
+              ：离开就解除配对，但记着的这段关系可以一键恢复
+            </span>
+            <button type="button" className="devices__ghost" onClick={onRejoin} title="用上次的密码重新配对（对方改过密码就会失败，届时重新输一次）">
+              一键恢复
+            </button>
+          </div>
         )}
 
         <h1>在线客户端</h1>

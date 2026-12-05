@@ -5,9 +5,9 @@
  * 只有一个终端在画。
  */
 
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 
-import type { ConnectionPhase, PairView } from '../../../shared/ipc'
+import type { ConnectionPhase } from '../../../shared/ipc'
 import type { SessionState } from '../../../shared/protocol'
 
 export interface SessionMeta {
@@ -60,10 +60,6 @@ interface SessionListProps {
   room?: boolean
   /** 这一屏是配对桌面：不进通话也能看这段配对下的终端（对方离线也在） */
   pairMode?: boolean
-  /** 我这段配对（对方是谁、在不在线） */
-  pair?: PairView | null
-  /** 解除配对（破坏性：配对下的终端一起结束，要二次确认） */
-  onUnpair?: () => void
   /** 我的宿主 node：用来判断房间里这条终端是谁那边在跑（自己共享 / 对方共享） */
   ownNode?: string
   /** 返回在线客户端列表（只撤画面，对方宿主上的 PTY 不动） */
@@ -97,8 +93,6 @@ export function SessionList({
   onDisconnect,
   room = false,
   pairMode = false,
-  pair,
-  onUnpair,
   ownNode,
   onBack,
   backLabel = '客户端'
@@ -106,22 +100,6 @@ export function SessionList({
   const online = phase === 'online' && agentOnline
   // 正在改名的那个标签（只有一个）：{ id, value }
   const [editing, setEditing] = useState<{ id: string; value: string } | null>(null)
-  /** 解除配对是破坏性的（配对下的终端一起结束）：要连点两次。 */
-  const [unpairArming, setUnpairArming] = useState(false)
-  const unpairTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  const requestUnpair = (): void => {
-    if (!unpairArming) {
-      setUnpairArming(true)
-      if (unpairTimer.current) clearTimeout(unpairTimer.current)
-      unpairTimer.current = setTimeout(() => setUnpairArming(false), 3000)
-      return
-    }
-    if (unpairTimer.current) clearTimeout(unpairTimer.current)
-    setUnpairArming(false)
-    onUnpair?.()
-  }
-
   return (
     <aside className={collapsed ? 'sidebar sidebar--collapsed' : 'sidebar'}>
       <header className="sidebar__head">
@@ -327,23 +305,6 @@ export function SessionList({
         {!collapsed && <span>离开</span>}
         {!collapsed && <kbd>⌘⇧D</kbd>}
       </button>
-
-      {!collapsed && pairMode && pair && (
-        <button
-          type="button"
-          className="modebtn modebtn--unpair"
-          onClick={requestUnpair}
-          title="解除配对：配对号作废，挂在上面的终端会一起结束（PTY 关闭）"
-        >
-          <span className="modebtn__dot modebtn__dot--warn" />
-          <span>{unpairArming ? '再点一次确认解除' : '解除配对'}</span>
-          {unpairArming ? (
-            <span className="foot__ro">终端会结束</span>
-          ) : (
-            pair.peerOnline === false && <span className="foot__ro">对方离线</span>
-          )}
-        </button>
-      )}
 
       {!collapsed && (
         <footer className="sidebar__foot">

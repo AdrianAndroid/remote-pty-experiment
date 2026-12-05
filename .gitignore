@@ -45,8 +45,22 @@ openspec/.cache/
 # 本机 agent 状态 / 本地配置
 .myflicker/
 
+# 项目记忆与本机私有配置（.workbuddy/agent-api-config.local.md 含三方密钥）
+.workbuddy/
+
+# 手工打 asar 的暂存目录（scripts/build-asar-local.mjs 会自动重建）
+.asar-stage*
+
+# 调试期落在仓库根的构建产物副本
+/index.js
+
 # 测试中间产物（apps/desktop/test 编译输出）
 .tmp/
 
 # 本机运维真值（真实域名 / IP / 路径只放这里，绝不入库）
 ops/local.md
+
+# 产物包不入库（>100MB 会被 GitHub 拒收）：留一份在 ~/rpty-dist 与本机 installers/
+installers/*.deb
+installers/*.dmg
+installers/*.exe

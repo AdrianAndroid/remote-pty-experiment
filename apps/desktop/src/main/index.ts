@@ -9,8 +9,24 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { BrowserWindow, Menu, app, ipcMain, shell } from 'electron'
-import type { MenuCommand, RelayConfig } from '../shared/ipc'
+import type {
+  AgentChatOptions,
+  AgentHistoryAction,
+  AgentInfo,
+  AgentMessage,
+  AgentTaskOptions,
+  MenuCommand,
+  RelayConfig
+} from '../shared/ipc'
 import { IpcChannel } from '../shared/ipc'
+import {
+  agentHistory,
+  cancelAll,
+  cancelChat,
+  seedAgentSettings,
+  startChat
+} from './agent'
+import { startTask, stopAllTasks, stopTask } from './agent-task'
 import { stopAgentHost, syncAgentHost } from './agent-host'
 import { RelayClient } from './relay-client'
 import {
@@ -19,7 +35,15 @@ import {
   profilesRoot,
   seedProfile
 } from './profile'
-import { hostEnabled, loadConfig, saveConfig, saveHost, saveReadOnly } from './store'
+import {
+  hostEnabled,
+  loadConfig,
+  loadPairMemory,
+  saveConfig,
+  saveHost,
+  savePairMemory,
+  saveReadOnly
+} from './store'
 import { loadSettings, saveSettings } from './settings'
 
 let win: BrowserWindow | null = null
@@ -247,6 +271,11 @@ function buildMenu(): void {
           accelerator: 'CmdOrCtrl+B',
           click: () => sendMenu('toggle-sidebar')
         },
+        {
+          label: '收起 / 展开 Agent',
+          accelerator: 'CmdOrCtrl+J',
+          click: () => sendMenu('toggle-agent')
+        },
         { type: 'separator' },
         {
           label: '只读模式（只看不动）',
@@ -293,6 +322,48 @@ function buildMenu(): void {
 
   // Cmd+1..9 直接跳标签，由渲染层自己处理更简单，菜单里只做占位说明。
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+}
+
+/**
+ * 记下这次配对：对方是谁 + 用的什么密码 + 配对号。
+ *
+ * 配对号由两端 client id 推导（pair_id_of），所以下次连同一个人一定还是同一个号
+ * —— 标签桶 pair:<id> 能直接命中，终端布局看着像「恢复」了。
+ */
+/** 最近一次手动输入的通话密码：解除配对时用它把记忆补全（含密码）。 */
+let lastJoinPassword = ''
+
+/**
+ * 离开前补记一次：这时 pair 已经存在，配对号一定拿得到。
+ *
+ * 刚 join 成功那一刻 applyPair 可能还没到（ROOM_OPEN 后才有），
+ * 所以「有 id 的完整记忆」在这里落最靠谱。
+ */
+function rememberCurrentPair(relay: RelayClient, password: string): void {
+  const pair = relay.status.pair
+  if (!pair) return
+  savePairMemory({
+    client: pair.peer.client ?? '',
+    name: pair.peer.name ?? '',
+    host: pair.peer.host ?? '',
+    pair: pair.id,
+    password,
+    at: Date.now()
+  })
+}
+
+function rememberPair(relay: RelayClient, clientId: string, password: string): void {
+  const status = relay.status
+  const peer = (status.clients ?? []).find((item) => item.client === clientId)
+  const pair = status.pair?.id || status.room?.pairId || ''
+  savePairMemory({
+    client: clientId,
+    name: peer?.name ?? status.pair?.peer.name ?? '',
+    host: peer?.host ?? status.pair?.peer.host ?? '',
+    pair,
+    password,
+    at: Date.now()
+  })
 }
 
 function registerIpc(): void {
@@ -362,9 +433,27 @@ function registerIpc(): void {
 
   ipcMain.handle(
     IpcChannel.RoomJoin,
-    async (_event, payload: { clientId: string; password: string }) =>
-      relay.joinRoom(payload?.clientId ?? '', payload?.password ?? '')
+    async (_event, payload: { clientId: string; password: string }) => {
+      const clientId = payload?.clientId ?? ''
+      const password = payload?.password ?? ''
+      const result = await relay.joinRoom(clientId, password)
+      // 配对成功就把「跟谁配的」记在本机：离开通话会解除配对，
+      // 下次连同一个人不用再翻密码、也不用重新回忆上次在哪个窗口。
+      if (result.ok) {
+        lastJoinPassword = password
+        rememberPair(relay, clientId, password)
+      }
+      return result
+    }
   )
+  ipcMain.handle(IpcChannel.PairMemory, async () => loadPairMemory())
+  ipcMain.handle(IpcChannel.PairMemoryRejoin, async () => {
+    const memory = loadPairMemory()
+    if (!memory) return { ok: false, message: '本机还没有配对记录' }
+    const result = await relay.joinRoom(memory.client, memory.password)
+    if (result.ok) rememberPair(relay, memory.client, memory.password)
+    return result
+  })
   ipcMain.handle(IpcChannel.RoomLeave, async () => {
     await relay.leaveRoom()
   })
@@ -372,7 +461,11 @@ function registerIpc(): void {
   ipcMain.handle(IpcChannel.PairClose, async () => {
     await relay.closePair()
   })
-  ipcMain.handle(IpcChannel.PairUnpair, async () => relay.unpair())
+  ipcMain.handle(IpcChannel.PairUnpair, async () => {
+    // 解除前把这段配对写进本机记忆：离开即解除，但下次要能一键恢复。
+    rememberCurrentPair(relay, lastJoinPassword)
+    return relay.unpair()
+  })
   ipcMain.handle(IpcChannel.PasswordInfo, async () => relay.getPasswordInfo())
   ipcMain.handle(IpcChannel.PasswordSet, async (_event, password: string) =>
     relay.setPassword(password)
@@ -413,8 +506,97 @@ function registerIpc(): void {
     relay.rename(payload.leafId, payload.title)
   })
 
-  ipcMain.handle(IpcChannel.SettingsGet, () => loadSettings())
+  // 设置面板要读写代理与 Agent 配置，但密钥明文不能进渲染进程：
+  // 这里统一把 apiKey 抹成空串，界面只看 hasKey（agent:info）。
+  ipcMain.handle(IpcChannel.SettingsGet, () => {
+    const current = loadSettings()
+    return { ...current, agent: { ...current.agent, apiKey: '' } }
+  })
   ipcMain.handle(IpcChannel.SettingsSet, (_event, patch) => saveSettings(patch ?? {}))
+
+  // 侧栏 Agent：配置（密钥只回布尔）、对话、取消、历史。
+  ipcMain.handle(IpcChannel.AgentInfo, (): AgentInfo => {
+    const agent = loadSettings().agent
+    return {
+      baseUrl: agent.baseUrl,
+      model: agent.model,
+      hasKey: Boolean(agent.apiKey),
+      systemPrompt: agent.systemPrompt,
+      contextLines: agent.contextLines,
+      width: agent.width,
+      collapsed: agent.collapsed
+    }
+  })
+  ipcMain.handle(IpcChannel.AgentChat, async (_event, options: AgentChatOptions) =>
+    startChat(options, (channel, payload) => {
+      // agent.ts 内部用短名 'chunk'/'done'；渲染层订阅的是完整通道名。
+      // 这里必须映射，否则事件发到无人监听的通道，界面永远转圈。
+      const ipcChannel = channel === 'chunk' ? IpcChannel.AgentChunk : IpcChannel.AgentDone
+      send(ipcChannel, payload)
+    })
+  )
+  ipcMain.handle(IpcChannel.AgentCancel, (_event, requestId: string) => {
+    cancelChat(requestId)
+  })
+  ipcMain.handle(
+    IpcChannel.AgentHistory,
+    (_event, action: AgentHistoryAction, sessionKey: string, messages?: AgentMessage[]) =>
+      agentHistory(action, sessionKey, messages)
+  )
+
+  // ---- 任务式执行：主进程跑循环，终端读写与确认由渲染层应答。
+  // 每个请求带 id，主进程 once 等结果；超时按「拒绝」处理，绝不默认放行。
+  const ask = <T,>(channel: string, payload: unknown, timeoutMs = 15000): Promise<T> =>
+    new Promise<T>((resolve) => {
+      const reqId = `r-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      const done = (value: T): void => {
+        ipcMain.removeListener(`${channel}:result`, onResult)
+        clearTimeout(timer)
+        resolve(value)
+      }
+      const onResult = (_e: unknown, rid: string, value: T): void => {
+        if (rid === reqId) done(value)
+      }
+      const timer = setTimeout(() => done(undefined as unknown as T), timeoutMs)
+      ipcMain.once(`${channel}:result`, onResult)
+      send(channel, { ...(payload as object), id: reqId })
+    })
+
+  ipcMain.handle(IpcChannel.AgentTaskStart, async (_event, options: AgentTaskOptions) => {
+    try {
+      const taskId = await startTask(options, {
+        capture: async (lines) =>
+          (await ask<string>(IpcChannel.AgentCaptureReq, { leafId: options.leafId, lines }, 5000)) ?? '',
+        write: async (data) =>
+          (await ask<{ ok: boolean; error?: string }>(IpcChannel.AgentWriteReq, { leafId: options.leafId, data }, 5000)) ??
+          { ok: false, error: '渲染层没有响应写终端请求' },
+        confirm: async (req) =>
+          Boolean(
+            await ask<boolean>(IpcChannel.AgentConfirmReq, { ...req, owned: options.owned }, 10 * 60 * 1000)
+          ),
+        emit: (event) => send(IpcChannel.AgentTaskEvent, event)
+      })
+      return { taskId }
+    } catch (err) {
+      return { taskId: '', error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  ipcMain.handle(IpcChannel.AgentTaskStop, (_event, taskId: string) => {
+    if (taskId) stopTask(taskId)
+    else stopAllTasks()
+  })
+
+  // 渲染层的应答：直接转给 ask() 的监听器。
+  ipcMain.on(IpcChannel.AgentCaptureRep, (_e, rid: string, text: string) => {
+    ipcMain.emit(`${IpcChannel.AgentCaptureReq}:result`, _e, rid, text)
+  })
+  ipcMain.on(IpcChannel.AgentWriteRep, (_e, rid: string, payload: { ok: boolean; error?: string }) => {
+    ipcMain.emit(`${IpcChannel.AgentWriteReq}:result`, _e, rid, payload)
+  })
+  ipcMain.on(IpcChannel.AgentConfirmRep, (_e, rid: string, approved: boolean) => {
+    ipcMain.emit(`${IpcChannel.AgentConfirmReq}:result`, _e, rid, approved)
+  })
 
   ipcMain.handle(IpcChannel.SessionSnapshot, () => relay.snapshot())
 
@@ -446,6 +628,9 @@ app.whenReady().then(() => {
   }
   registerIpc()
   buildMenu()
+  // 首次运行：从本机私有配置补一次空字段，之后完全以设置面板为准。
+  // 必须早于 createWindow：渲染层一挂载就会读 agentInfo。
+  seedAgentSettings()
   createWindow()
 
   // 有保存过的配置就静默尝试一次，失败也留在连接页。
@@ -463,10 +648,16 @@ app.whenReady().then(() => {
   })
 })
 
-// 窗口全关 = 这个客户端下线。macOS 的「关窗不退」会让 relay 一直认为它还在线，
-// 于是在线列表里留一条点不开也进不去的僵尸卡片。终端不受影响：PTY 在本地 agent 里。
+// 关窗 ≠ 退出（macOS 惯例，也是 docs/24 的口径：窗口可关，shell 不死）。
+//
+// 以前这里无条件 app.quit()，理由是「关窗不退会留一张点不开的僵尸卡片」——
+// 但实测反了：宿主 sidecar 是主进程的子进程，app.quit() 会把它一起带走，
+// 所有 PTY 跟着死，用户下次打开终端全没了。点不开的卡片是因为窗口没了，
+// 不是客户端不在线；点 Dock 图标把窗口叫回来就又能进。
+//
+// 真退出（⌘Q / 菜单退出）走 before-quit，那边会跟 relay 有序告别。
 app.on('window-all-closed', () => {
-  app.quit()
+  if (process.platform !== 'darwin') app.quit()
 })
 
 // 退出前先跟 relay 有序告别：CTL_LEAVE 让配对的另一端也知道，再关 ctl，
@@ -476,6 +667,8 @@ app.on('before-quit', (event) => {
   if (quitting) return
   quitting = true
   event.preventDefault()
+  // 在途的模型请求一律断掉，别让 SSE 挂在退出流程里。
+  cancelAll()
   // 先让宿主跟 relay 告别（HOST_EXIT），否则另一端要干等一分钟才知道本机没了。
   stopAgentHost('应用退出')
   void relay.disconnect().finally(() => {

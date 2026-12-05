@@ -10,8 +10,11 @@
     "preview": "electron-vite preview",
     "start": "electron .",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
-    "test": "pnpm run test:profile",
+    "test": "pnpm run test:profile && pnpm run test:agent",
     "test:profile": "tsc src/main/profile.ts --outDir .tmp/profile-test --module es2020 --target es2020 --moduleResolution bundler --skipLibCheck && mv .tmp/profile-test/profile.js .tmp/profile-test/profile.mjs && node test/profile.test.mjs",
+    "test:compile": "tsc --rootDir src --outDir .tmp/agent-test --module commonjs --target es2020 --moduleResolution node --esModuleInterop --skipLibCheck src/main/agent.ts src/main/settings.ts src/shared/command-policy.ts src/renderer/src/lib/terminal-registry.ts src/shared/ipc.ts",
+    "test:agent": "pnpm run test:compile && node --test test/agent-contract.test.cjs test/terminal-registry.test.cjs test/agent.test.cjs test/command-policy.test.cjs",
+    "test:regression": "pnpm run test:compile && node --test test/agent-regression.test.cjs",
     "pack:mac": "electron-vite build && electron-builder --mac dir",
     "pack:linux": "electron-vite build && electron-builder --linux deb --config.npmRebuild=false",
     "postinstall": "node scripts/fix-native.mjs"

@@ -230,6 +230,28 @@ client enterRoom()：activeNode=null、清空本地会话表、resyncSessions
   127.0.0.1 指的是那台机器自己**：要在设置里填跑 Clash 那台的局域网地址，并在 Clash 里开允许局域网连接。
 - rpty 自己的 `wss://` 控制连接不受这项设置影响（它走系统网络；真要提速得另外做 WS 代理）。
 
+设置文件带 `version: 1`（第二个字段 `agent` 加入时立的迁移锚点），读旧文件按字段兜底。
+
+### 1.9 侧栏 Agent 是纯客户端功能（不经过 relay）
+
+右上角的 Agent 侧栏是**并联新增的一层**，不是对终端链路的改造：
+
+- **服务端零改动**：`server/relay.py`、`/ctl`、`/d` 数据面、宿主 sidecar（`src/agent/`）一行没动。
+  聊天进程和 relay 没有连接；relay 不知道有 Agent 这回事。
+- **上下文只在本机读**：渲染层从当前标签的 xterm 缓冲取最后 N 行字符（`translateToString`），
+  不截屏、不读非当前标签、不读剪贴板。主进程看不到画面，也不解析 ANSI。
+- **密钥只在主进程**：模型 / Langfuse / OpenViking 的 key 只存在主进程内存和 `0600` 文件里，
+  IPC 只给渲染层 `hasKey: boolean`。模型调用从主进程直连 OpenAI 兼容 API。
+- **命令回填复用既有链路**：点「插入」调用现成的 `window.rpty.write(leafId, cmd)`，
+  等于模拟一次键盘输入；服务端逻辑不变。默认不带换行，「插入并回车」要二次确认。
+- **历史落本机**：`<userData>/agent-sessions.json`（0600），键是 `<可见域>|<sessionId>`，
+  和终端用同一个落盘 ID。另一端看不到你的对话。
+- **外部服务只存结构 / 提炼记忆**：Langfuse 只上报编排 trace（不含 prompt 原文），
+  OpenViking 只写提炼后的长期记忆；原始对话只在本机 `agent-sessions.json`。
+
+验收口径：relay / 测试 / sidecar 的 diff 为空；`python -m unittest discover -s tests` 全过；
+现有终端键盘、配对、只读、重连、画面刷新与改动前一致。
+
 
 ---
 

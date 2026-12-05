@@ -14,7 +14,7 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 
-import type { AppSettings, ProxySettings } from '../shared/ipc'
+import type { AgentSettings, AppSettings, ProxySettings } from '../shared/ipc'
 
 const DEFAULTS: AppSettings = {
   proxy: {
@@ -22,6 +22,15 @@ const DEFAULTS: AppSettings = {
     // 本机 Clash 的默认混合端口。留成默认值，用户只需要打勾。
     url: 'http://127.0.0.1:7897',
     noProxy: 'localhost,127.0.0.1,::1,*.local'
+  },
+  agent: {
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+    systemPrompt: '',
+    contextLines: 300,
+    width: 340,
+    collapsed: false
   }
 }
 
@@ -66,21 +75,55 @@ function normalizeProxy(raw: unknown, base: ProxySettings): ProxySettings {
   }
 }
 
+function normalizeAgent(raw: unknown, base: AgentSettings): AgentSettings {
+  const item = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>
+  const num = (v: unknown, fallback: number, lo: number, hi: number): number => {
+    const n = typeof v === 'number' ? v : Number(v)
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fallback
+  }
+  return {
+    baseUrl: typeof item.baseUrl === 'string' ? item.baseUrl.trim() : base.baseUrl,
+    // 空字符串 = 不修改（load 时就是"没设过"）
+    apiKey: typeof item.apiKey === 'string' ? item.apiKey.trim() : base.apiKey,
+    model: typeof item.model === 'string' ? item.model.trim() : base.model,
+    systemPrompt: typeof item.systemPrompt === 'string' ? item.systemPrompt : base.systemPrompt,
+    contextLines: num(item.contextLines, base.contextLines, 0, 800),
+    width: num(item.width, base.width, 280, 520),
+    collapsed: typeof item.collapsed === 'boolean' ? item.collapsed : base.collapsed
+  }
+}
+
 export function loadSettings(): AppSettings {
   const raw = readRaw()
-  return { proxy: normalizeProxy(raw.proxy, DEFAULTS.proxy) }
+  return {
+    proxy: normalizeProxy(raw.proxy, DEFAULTS.proxy),
+    agent: normalizeAgent(raw.agent, DEFAULTS.agent)
+  }
 }
 
 /** 只合并传进来的字段：改代理开关不能顺手把地址抹掉。 */
-export function saveSettings(patch: Partial<AppSettings>): AppSettings {
+export function saveSettings(patch: {
+  proxy?: Partial<ProxySettings>
+  agent?: Partial<AgentSettings>
+}): AppSettings {
   const current = loadSettings()
+  const agentPatch = patch.agent as Record<string, unknown> | undefined
+  // apiKey 留空表示"不修改"：设置面板不回传明文，避免它出现在渲染进程内存里。
+  const mergedAgent =
+    agentPatch && typeof agentPatch.apiKey === 'string' && agentPatch.apiKey.trim() === ''
+      ? { ...agentPatch, apiKey: current.agent.apiKey }
+      : agentPatch
   const next: AppSettings = {
-    proxy: patch.proxy ? normalizeProxy({ ...current.proxy, ...patch.proxy }, current.proxy) : current.proxy
+    proxy: patch.proxy ? normalizeProxy({ ...current.proxy, ...patch.proxy }, current.proxy) : current.proxy,
+    agent: patch.agent
+      ? normalizeAgent({ ...current.agent, ...mergedAgent }, current.agent)
+      : current.agent
   }
   const file = settingsPath()
   try {
     mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(file, JSON.stringify(next, null, 2), 'utf8')
+    // version 是迁移锚点：这是 settings.json 的第二段，以后加字段按它兜底。
+    writeFileSync(file, JSON.stringify({ version: 1, ...next }, null, 2), 'utf8')
     try {
       chmodSync(file, 0o600)
     } catch {

@@ -30,6 +30,10 @@ export const IpcChannel = {
   PairClose: 'pair:close',
   /** 渲染 -> 主：解除配对（终端各回创建者桌面） */
   PairUnpair: 'pair:unpair',
+  /** 渲染 -> 主：读本机记着的上次配对（离开即解除，下次一键恢复） */
+  PairMemory: 'pair:memory',
+  /** 渲染 -> 主：用记着的配对信息一键重连（对同一个客户端） */
+  PairMemoryRejoin: 'pair:memory-rejoin',
   /** 渲染 -> 主：查 / 改自己的通话密码 */
   PasswordInfo: 'auth:password-info',
   PasswordSet: 'auth:set-password',
@@ -86,7 +90,29 @@ export const IpcChannel = {
 
   /** 渲染 -> 主：读 / 改应用设置（代理等） */
   SettingsGet: 'settings:get',
-  SettingsSet: 'settings:set'
+  SettingsSet: 'settings:set',
+
+  /** 侧栏 Agent：读配置（密钥只回 hasKey 布尔） */
+  AgentInfo: 'agent:info',
+  /** 侧栏 Agent：一轮请求一条 requestId，结果用事件推，不阻塞渲染层 */
+  AgentChat: 'agent:chat',
+  AgentCancel: 'agent:cancel',
+  AgentHistory: 'agent:history',
+  /** 主 -> 渲染：流式增量 / 结束 */
+  AgentChunk: 'agent:chunk',
+  AgentDone: 'agent:done',
+
+  /** 任务式执行：渲染 -> 主 启动/停止，主 -> 渲染 推状态 */
+  AgentTaskStart: 'agent:task-start',
+  AgentTaskStop: 'agent:task-stop',
+  AgentTaskEvent: 'agent:task-event',
+  /** 主 -> 渲染：取终端快照 / 写终端 / 弹确认；渲染层回 :result */
+  AgentCaptureReq: 'agent:capture-req',
+  AgentCaptureRep: 'agent:capture-rep',
+  AgentWriteReq: 'agent:write-req',
+  AgentWriteRep: 'agent:write-rep',
+  AgentConfirmReq: 'agent:confirm-req',
+  AgentConfirmRep: 'agent:confirm-rep'
 } as const
 
 export type MenuCommand =
@@ -96,6 +122,7 @@ export type MenuCommand =
   | 'prev-tab'
   | 'goto-tab'
   | 'toggle-sidebar'
+  | 'toggle-agent'
   | 'toggle-readonly'
   | 'devices'
   | 'disconnect'
@@ -205,6 +232,17 @@ export interface JoinResult {
   message?: string
 }
 
+/** 本机记着的上次配对：离开即解除配对，这份记忆只为了下次一键恢复。 */
+export interface PairMemory {
+  client: string
+  name: string
+  host: string
+  pair: string
+  /** 上次用手输的对方密码；对方改过密码时一键恢复会失败并要求重输 */
+  password: string
+  at: number
+}
+
 export interface RelayStatus {
   phase: ConnectionPhase
   agentOnline: boolean
@@ -243,9 +281,163 @@ export interface ProxySettings {
   noProxy: string
 }
 
+/** 侧栏 Agent 设置。密钥只存主进程的 0600 设置文件，渲染层只拿 hasKey。 */
+export interface AgentSettings {
+  /** OpenAI 兼容地址，填到版本号为止，例如 https://newapi.zhaojian.xin/v1 */
+  baseUrl: string
+  apiKey: string
+  model: string
+  /** 附加 system 提示，可空 */
+  systemPrompt: string
+  /** 读当前终端最后多少行，0 = 关 */
+  contextLines: number
+  /** 侧栏宽度 / 折叠 */
+  width: number
+  collapsed: boolean
+}
+
+/** 渲染层能看到的 Agent 配置：不含密钥明文。 */
+export interface AgentInfo {
+  baseUrl: string
+  model: string
+  hasKey: boolean
+  systemPrompt: string
+  contextLines: number
+  width: number
+  collapsed: boolean
+}
+
 export interface AppSettings {
   proxy: ProxySettings
+  agent: AgentSettings
 }
+
+export interface AgentChatOptions {
+  /** 落盘会话键：<scope>|<sessionId> */
+  sessionKey: string
+  /** 当前标签的句柄，仅用于日志/回填提示 */
+  leafId: string
+  prompt: string
+  /** 把当前终端 tail 作为只读材料附上 */
+  includeContext: boolean
+  /** 覆盖设置里的 contextLines；0 = 不带 */
+  contextLines?: number
+  /**
+   * 当前终端 tail 的纯文本。主进程读不到 xterm，只能由渲染层取好带过来；
+   * includeContext 为 false 时主进程会忽略它。
+   */
+  context?: string
+}
+
+export interface AgentChunkPayload {
+  requestId: string
+  delta: string
+}
+
+export interface AgentDonePayload {
+  requestId: string
+  ok: boolean
+  code?: string
+  message?: string
+}
+
+export interface AgentMessage {
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  ts: number
+}
+
+// ---------------------------------------------------------------- 任务式执行
+
+export type AgentTaskStatus =
+  | 'running'
+  | 'awaiting-confirm'
+  | 'awaiting-user'
+  | 'done'
+  | 'aborted'
+  | 'failed'
+
+export type AgentStepKind = 'command' | 'read' | 'note'
+
+export interface AgentStep {
+  id: string
+  kind: AgentStepKind
+  /** 命令原文（read 步骤为空） */
+  command?: string
+  /** 策略判定的一句话理由 */
+  reason?: string
+  risk?: 'read' | 'write' | 'danger'
+  /** true = 命中白名单直接跑，false = 人工确认过 */
+  auto?: boolean
+  /** 命令结束后补上的结果摘要（尾部若干行） */
+  output?: string
+  /** 退出码（拿到才有） */
+  exitCode?: number | null
+  startedAt: number
+  endedAt?: number
+}
+
+export interface AgentTask {
+  id: string
+  sessionKey: string
+  leafId: string
+  goal: string
+  status: AgentTaskStatus
+  steps: AgentStep[]
+  /** 状态旁的补充说明：为什么中止 / 卡在哪 */
+  note?: string
+  /** 累计 token（网关返回 usage 才有） */
+  tokens: number
+  /** 估算费用（元），没有定价时为 null */
+  cost: number | null
+  startedAt: number
+  endedAt?: number
+}
+
+export interface AgentTaskEvent {
+  taskId: string
+  task?: AgentTask
+  /** 纯文本回答（无工具调用时） */
+  text?: string
+  error?: string
+}
+
+export interface AgentTaskOptions {
+  sessionKey: string
+  leafId: string
+  goal: string
+  /** 只读会话：任何写操作都拒绝 */
+  readOnly: boolean
+  /** true = 终端跑在本机；false = 对方共享 */
+  owned: boolean
+  /** 带多少行上下文 */
+  contextLines: number
+}
+
+/** 主进程向渲染层取一次终端快照。 */
+export interface AgentCaptureRequest {
+  id: string
+  leafId: string
+  lines: number
+}
+
+export interface AgentWriteRequest {
+  id: string
+  leafId: string
+  data: string
+}
+
+export interface AgentConfirmRequest {
+  id: string
+  taskId: string
+  command: string
+  reason: string
+  risk: 'read' | 'write' | 'danger'
+  /** 对方共享终端会额外提示 */
+  owned: boolean
+}
+
+export type AgentHistoryAction = 'load' | 'save' | 'clear'
 
 export interface SessionCreateOptions {
   leafId: string
@@ -341,6 +533,10 @@ export interface RptyBridge {
   closePair(): Promise<void>
   /** 解除配对：终端各回创建者的私有桌面 */
   unpair(): Promise<JoinResult>
+  /** 上次配对过谁（本机记忆，含密码，文件 600）：没配过返回 null */
+  pairMemory(): Promise<PairMemory | null>
+  /** 用记着的配对信息一键重连：只有对方在线且密码没改才成功 */
+  rejoinPairMemory(): Promise<JoinResult>
   /** 读 / 改自己的通话密码（别人连进来要过的门） */
   getPasswordInfo(): Promise<PasswordInfo>
   setPassword(password: string): Promise<JoinResult>
@@ -387,7 +583,32 @@ export interface RptyBridge {
   onNotice(handler: (text: string) => void): () => void
   onMenu(handler: (command: MenuCommand, arg?: number) => void): () => void
 
-  /** 应用设置：代理等。改完对之后新开的终端生效。 */
+  /** 应用设置：代理等。改完对之后新开的终端生效。agent 可按字段局部更新。 */
   getSettings(): Promise<AppSettings>
-  updateSettings(patch: Partial<AppSettings>): Promise<AppSettings>
+  updateSettings(patch: { proxy?: Partial<ProxySettings>; agent?: Partial<AgentSettings> }): Promise<AppSettings>
+
+  /** 侧栏 Agent：配置（不含密钥明文）、对话、取消、历史 */
+  agentInfo(): Promise<AgentInfo>
+  agentChat(options: AgentChatOptions): Promise<{ requestId: string; error?: string }>
+  agentCancel(requestId: string): Promise<void>
+  agentHistory(
+    action: AgentHistoryAction,
+    sessionKey: string,
+    messages?: AgentMessage[]
+  ): Promise<AgentMessage[]>
+  onAgentChunk(handler: (payload: AgentChunkPayload) => void): () => void
+  onAgentDone(handler: (payload: AgentDonePayload) => void): () => void
+
+  /** 任务式执行：工具闭环（读终端 → 写终端 → 等结果） */
+  agentTaskStart(options: AgentTaskOptions): Promise<{ taskId: string; error?: string }>
+  agentTaskStop(taskId: string): Promise<void>
+  onAgentTaskEvent(handler: (payload: AgentTaskEvent) => void): () => void
+
+  /** 主进程发来的三类请求，渲染层在这三处把关 */
+  onAgentCapture(handler: (req: AgentCaptureRequest) => void): () => void
+  replyAgentCapture(id: string, text: string, cols?: number): void
+  onAgentWrite(handler: (req: AgentWriteRequest) => void): () => void
+  replyAgentWrite(id: string, ok: boolean, error?: string): void
+  onAgentConfirm(handler: (req: AgentConfirmRequest) => void): () => void
+  replyAgentConfirm(id: string, approved: boolean): void
 }

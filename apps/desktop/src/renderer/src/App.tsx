@@ -18,11 +18,13 @@ import type {
   ClientInfo,
   ConfigInfo,
   MenuCommand,
+  PairMemory,
   PasswordInfo,
   RelayStatus,
   SessionAdoptedPayload
 } from '../../shared/ipc'
 import type { SessionState } from '../../shared/protocol'
+import { AgentPanel } from './components/agent-panel'
 import { SessionList, type SessionMeta } from './components/session-list'
 import { TerminalPane } from './components/terminal-pane'
 import { ConnectScreen } from './screens/connect'
@@ -157,8 +159,12 @@ export default function App(): React.JSX.Element {
   const [passwordOpen, setPasswordOpen] = useState(false)
   /** 设置面板（代理等）；左下角 ⚙ 打开 */
   const [settingsOpen, setSettingsOpen] = useState(false)
+  /** Agent 侧栏折叠：菜单/快捷键发来的 toggle 计数，组件自己记得展开态 */
+  const [agentToggle, setAgentToggle] = useState(0)
   /** 新建终端时「在哪台机器上开」的选择框；null = 没开 */
   const [createPicker, setCreatePicker] = useState<CreateTargetOption[] | null>(null)
+  /** 本机记着的上次配对：离开通话会解除配对，这份记忆用来一键恢复 */
+  const [pairMemory, setPairMemory] = useState<PairMemory | null>(null)
   /** 配对请求的超时计时：relay 不回话时也得把「连接中…」收掉，不能一直转 */
   const joinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -169,6 +175,18 @@ export default function App(): React.JSX.Element {
   const online = status.phase === 'online'
   const pairIdRef = useRef('')
   pairIdRef.current = pairId
+  const pairOpenRef = useRef(false)
+  pairOpenRef.current = pairOpen
+
+  useEffect(() => {
+    let alive = true
+    void window.rpty.pairMemory().then((memory) => {
+      if (alive) setPairMemory(memory)
+    })
+    return () => {
+      alive = false
+    }
+  }, [status.phase, pair?.id, status.room?.id])
 
   const statusRef = useRef(status)
   statusRef.current = status
@@ -189,6 +207,8 @@ export default function App(): React.JSX.Element {
   const mySelf = (status.clients ?? []).find((item) => item.client === status.clientId)
   /** 我认领的宿主：自己机器上跑 PTY 的那个 agent */
   const ownHostNode = mySelf?.host ?? ''
+  const ownHostNodeRef = useRef('')
+  ownHostNodeRef.current = ownHostNode
   const myClientId = status.clientId ?? ''
   const myClientIdRef = useRef('')
   myClientIdRef.current = myClientId
@@ -201,8 +221,10 @@ export default function App(): React.JSX.Element {
       const id = roomRef.current.pairId
       return id ? pairScopeKey(id) : null
     }
-    if (pairIdRef.current) return pairScopeKey(pairIdRef.current)
     if (privateNodeRef.current !== null) return MINE_KEY
+    // 只有真的站在配对桌面才算配对桶：光「有配对关系」不算，否则
+    // 我的终端会往 pair:<id> 里写，重启后标签跑到错误的那一屏去。
+    if (pairOpenRef.current && pairIdRef.current) return pairScopeKey(pairIdRef.current)
     return null
   }, [])
 
@@ -409,6 +431,8 @@ export default function App(): React.JSX.Element {
     // 房间关了：终端属于配对，不跟着房间走 —— 只清掉房间这一层状态。
     const offRoomClosed = window.rpty.onRoomClosed(({ reason, peerName, byMe }) => {
       privateNodeRef.current = null
+      // 房间没了：正在跑的 Agent 任务不能继续往一条已结束的终端里写。
+      void window.rpty.agentTaskStop('')
       // 没有配对（旧 relay / 旧客户端开的终端）才清屏；配对终端继续留在桌面上。
       if (!roomRef.current?.pairId && !pairIdRef.current) {
         setSessions([])
@@ -438,6 +462,7 @@ export default function App(): React.JSX.Element {
     })
 
     const offPairClosed = window.rpty.onPairClosed(({ byMe }) => {
+      void window.rpty.agentTaskStop('')
       setSessions([])
       setActiveId(null)
       setPrivateNode(null)
@@ -547,7 +572,13 @@ export default function App(): React.JSX.Element {
       return
     }
     const roomNow = roomRef.current
-    if (!roomNow && privateNodeRef.current === null) return
+    if (!roomNow && privateNodeRef.current === null && !pairOpenRef.current) return
+    // 配对桌面没有「当前节点」：⌘T 默认开在自己宿主机上（PTY 在本机跑，
+    // 对方看得见）；本机宿主没起来时明确报错，不要静默什么都不做。
+    if (!roomNow && privateNodeRef.current === null && !ownHostNodeRef.current) {
+      setError('本机宿主没上线：配对桌面里新建终端需要本机 agent 在跑')
+      return
+    }
     setError('')
     const { cols, rows } = estimateSize()
     const leafId = crypto.randomUUID()
@@ -569,7 +600,7 @@ export default function App(): React.JSX.Element {
           state: 'connecting',
           owned: true,
           owner: roomNow ? '' : myClientIdRef.current,
-          node: targetNode ?? privateNodeRef.current ?? undefined,
+          node: targetNode ?? privateNodeRef.current ?? ownHostNodeRef.current ?? undefined,
           index: guess,
           renamed: false,
           // 房间里顺序只认 relay 的编号，两端才会一模一样。
@@ -579,7 +610,9 @@ export default function App(): React.JSX.Element {
     })
     setActiveId(leafId)
     // 房间里的机器由用户在弹窗里选（对方优先）；私有桌面就是自己这台。
-    const target = targetNode ?? (roomNow ? undefined : (privateNodeRef.current ?? undefined))
+    const target =
+      targetNode ??
+      (roomNow ? undefined : (privateNodeRef.current ?? ownHostNodeRef.current ?? undefined))
     const result = await window.rpty.create({ leafId, cols, rows, target })
     if (!result.ok) {
       setSessions((prev) => prev.filter((item) => item.id !== leafId))
@@ -797,6 +830,33 @@ export default function App(): React.JSX.Element {
     }
   }, [joinTarget])
 
+  /**
+   * 用本机记着的配对一键恢复。
+   *
+   * 记着密码就直接进房；没有密码（比如上一版留下的旧配对）就把这个客户端
+   * 丢进密码框，让人补一次 —— 别拿空密码去撞 relay 再回一句看不懂的错。
+   */
+  const rejoinPair = useCallback(async () => {
+    setError('')
+    if (!pairMemory) return
+    if (!pairMemory.password) {
+      openJoin({
+        client: pairMemory.client,
+        name: pairMemory.name,
+        host: pairMemory.host
+      })
+      return
+    }
+    setBusy(true)
+    const result = await window.rpty.rejoinPairMemory()
+    setBusy(false)
+    if (!result.ok) {
+      setError(result.message ?? '恢复失败：对方可能改了密码，点它重新输一次')
+      return
+    }
+    void window.rpty.getStatus().then(setStatus)
+  }, [pairMemory, openJoin])
+
   const openPasswordSettings = useCallback(() => {
     setPasswordOpen(true)
   }, [])
@@ -873,13 +933,23 @@ export default function App(): React.JSX.Element {
 
   // ---------------------------------------------------------- 菜单与快捷键
 
-  const workspaceOpen = !!(room || privateNode)
+  const workspaceOpen = !!(room || privateNode || pairOpen)
   const closeOrLeaveRef = useRef<() => Promise<void>>(async () => {})
 
   useEffect(() => {
     closeOrLeaveRef.current = async () => {
-      if (roomRef.current) await leaveRoom()
-      else if (privateNodeRef.current) await closeWorkspace()
+      if (roomRef.current) {
+        // 离开通话 = 解除配对：配对号作废，这段配对下的终端一起结束。
+        await leaveRoom()
+        if (pairIdRef.current) await window.rpty.unpair()
+        return
+      }
+      if (pairOpenRef.current) {
+        if (pairIdRef.current) await window.rpty.unpair()
+        await closeWorkspace()
+        return
+      }
+      if (privateNodeRef.current) await closeWorkspace()
     }
   }, [leaveRoom, closeWorkspace])
 
@@ -922,6 +992,9 @@ export default function App(): React.JSX.Element {
         case 'toggle-readonly':
           void toggleReadOnly()
           break
+        case 'toggle-agent':
+          setAgentToggle((value) => value + 1)
+          break
         case 'devices':
           void closeOrLeaveRef.current()
           break
@@ -945,6 +1018,13 @@ export default function App(): React.JSX.Element {
     const onKeyDown = (event: KeyboardEvent): void => {
       const meta = event.metaKey || event.ctrlKey
       if (!meta) return
+      // ⌘J：折叠 / 展开侧栏 Agent（⌘K 被 xterm 清屏占了，所以选 J）。
+      if (!event.shiftKey && (event.key === 'j' || event.key === 'J')) {
+        event.preventDefault()
+        event.stopPropagation()
+        setAgentToggle((value) => value + 1)
+        return
+      }
       const digit = Number.parseInt(event.key, 10)
       if (Number.isFinite(digit) && digit >= 1 && digit <= 9) {
         event.preventDefault()
@@ -990,6 +1070,8 @@ export default function App(): React.JSX.Element {
           passwordIsDefault={status.passwordIsDefault}
           pair={pair}
           onOpenPair={() => void openPairWorkspace()}
+          pairMemory={pairMemory}
+          onRejoin={rejoinPair}
           onExitRelay={() => void handleDisconnect()}
           onReload={() => void window.rpty.getStatus().then(setStatus)}
           // 入口常驻：没宿主也要能点一次，点了会明确告诉你「本机 agent 没起来」，
@@ -1042,6 +1124,15 @@ export default function App(): React.JSX.Element {
   const visibleActiveId = visibleSessions.some((item) => item.id === activeId)
     ? activeId
     : (visibleSessions[0]?.id ?? null)
+  const activeSession = visibleSessions.find((item) => item.id === visibleActiveId) ?? null
+  /**
+   * Agent 历史的落盘键：可见域 + relay 的 sessionId。
+   * 和终端用同一个 ID：终端在，记忆就在；重启/重连接得上。
+   */
+  const agentScope = pairOpen && pairId ? pairScopeKey(pairId) : (privateNode !== null ? MINE_KEY : 'mine')
+  const agentSessionKey = activeSession?.sessionId
+    ? `${agentScope}|${activeSession.sessionId}`
+    : ''
 
   return (
     <div className="app">
@@ -1065,8 +1156,6 @@ export default function App(): React.JSX.Element {
         backLabel={room ? '离开通话' : '设备列表'}
         room={!!room}
         pairMode={pairOpen}
-        pair={pair}
-        onUnpair={() => void window.rpty.unpair()}
         ownNode={ownHostNode}
       />
 
@@ -1112,6 +1201,18 @@ export default function App(): React.JSX.Element {
         <Toast text={notice} onClose={() => setNotice('')} />
       </main>
 
+      {agentSessionKey && activeSession && (
+        <AgentPanel
+          sessionKey={agentSessionKey}
+          leafId={activeSession.id}
+          title={activeSession.title}
+          owned={activeSession.owned}
+          readOnly={readOnly}
+          toggleSignal={agentToggle}
+          onNotice={setNotice}
+        />
+      )}
+
       <TargetPicker
         options={createPicker}
         onPick={(node) => {
@@ -1143,15 +1244,23 @@ function SettingsDialog({
   onNotice: (text: string) => void
 }): React.JSX.Element {
   const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [info, setInfo] = useState<Awaited<ReturnType<typeof window.rpty.agentInfo>> | null>(null)
+  const [agentKey, setAgentKey] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => {
     void window.rpty.getSettings().then(setSettings)
+    void window.rpty.agentInfo().then(setInfo)
   }, [])
 
   const patch = (next: Partial<AppSettings['proxy']>): void => {
     setSettings((prev) => (prev ? { ...prev, proxy: { ...prev.proxy, ...next } } : prev))
+  }
+  const patchAgent = (next: Record<string, unknown>): void => {
+    setSettings((prev) =>
+      prev ? { ...prev, agent: { ...prev.agent, ...next } as AppSettings['agent'] } : prev
+    )
   }
 
   const save = async (): Promise<void> => {
@@ -1164,12 +1273,24 @@ function SettingsDialog({
     }
     setSaving(true)
     try {
-      const next = await window.rpty.updateSettings({ proxy: { ...settings.proxy, url } })
+      const agentPatch: Partial<AppSettings['agent']> = {
+        baseUrl: settings.agent.baseUrl.trim(),
+        model: settings.agent.model.trim(),
+        systemPrompt: settings.agent.systemPrompt,
+        contextLines: settings.agent.contextLines
+      }
+      if (agentKey.trim()) agentPatch.apiKey = agentKey.trim()
+      const next = await window.rpty.updateSettings({
+        proxy: { ...settings.proxy, url },
+        agent: agentPatch
+      })
       setSettings(next)
+      setInfo(await window.rpty.agentInfo())
+      setAgentKey('')
       onNotice(
         next.proxy.enabled
-          ? `终端代理已开启：新开的终端走 ${next.proxy.url}`
-          : '终端代理已关闭：新开的终端直连'
+          ? `已保存：新开的终端走 ${next.proxy.url}；Agent 配置已更新`
+          : '已保存：终端直连；Agent 配置已更新'
       )
       // 存完就关：Toast 在面板底下看不见，关掉才看得到「已开启 / 已关闭」。
       onSettingsOpen(false)
@@ -1225,6 +1346,54 @@ function SettingsDialog({
                 <code className="modal__code">curl -I https://github.com</code>。
               </p>
             )}
+
+            <div className="modal__identity">
+              <p className="modal__identity-title">侧栏 Agent（本机，不经过 relay）</p>
+              <p className="modal__hint">
+                OpenAI 兼容地址，填到版本号为止。密钥只存在本机设置文件里，另一端看不到。
+                {info?.hasKey ? ' 当前已保存密钥；留空表示不修改。' : ' 当前还没有密钥。'}
+              </p>
+              <input
+                className="modal__input"
+                type="text"
+                value={settings.agent.baseUrl}
+                autoComplete="off"
+                placeholder="https://newapi.zhaojian.xin/v1"
+                onChange={(e) => patchAgent({ baseUrl: e.target.value })}
+              />
+              <input
+                className="modal__input"
+                type="password"
+                value={agentKey}
+                autoComplete="off"
+                placeholder={info?.hasKey ? 'apiKey（留空不修改）' : 'apiKey'}
+                onChange={(e) => setAgentKey(e.target.value)}
+              />
+              <input
+                className="modal__input"
+                type="text"
+                value={settings.agent.model}
+                autoComplete="off"
+                placeholder="模型名，例如 ark-code-latest"
+                onChange={(e) => patchAgent({ model: e.target.value })}
+              />
+              <input
+                className="modal__input"
+                type="number"
+                min={0}
+                max={800}
+                value={settings.agent.contextLines}
+                placeholder="带上下文行数（0 = 不带）"
+                onChange={(e) => patchAgent({ contextLines: Number(e.target.value) })}
+              />
+              <textarea
+                className="modal__input"
+                rows={2}
+                value={settings.agent.systemPrompt}
+                placeholder="附加 system 提示（可留空）"
+                onChange={(e) => patchAgent({ systemPrompt: e.target.value })}
+              />
+            </div>
 
             <div className="modal__actions">
               <button type="button" className="btn" onClick={() => onSettingsOpen(false)}>

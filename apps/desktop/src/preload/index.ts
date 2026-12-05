@@ -4,6 +4,17 @@
 
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
+  AgentCaptureRequest,
+  AgentChatOptions,
+  AgentChunkPayload,
+  AgentConfirmRequest,
+  AgentDonePayload,
+  AgentHistoryAction,
+  AgentInfo,
+  AgentMessage,
+  AgentTaskEvent,
+  AgentTaskOptions,
+  AgentWriteRequest,
   AppSettings,
   ConfigInfo,
   MenuCommand,
@@ -36,6 +47,8 @@ const bridge: RptyBridge = {
   openPair: () => ipcRenderer.invoke(IpcChannel.PairOpen),
   closePair: () => ipcRenderer.invoke(IpcChannel.PairClose),
   unpair: () => ipcRenderer.invoke(IpcChannel.PairUnpair),
+  pairMemory: () => ipcRenderer.invoke(IpcChannel.PairMemory),
+  rejoinPairMemory: () => ipcRenderer.invoke(IpcChannel.PairMemoryRejoin),
   getPasswordInfo: () => ipcRenderer.invoke(IpcChannel.PasswordInfo),
   setPassword: (password: string) => ipcRenderer.invoke(IpcChannel.PasswordSet, password),
   resetIdentity: () => ipcRenderer.invoke(IpcChannel.IdentityReset),
@@ -78,6 +91,36 @@ const bridge: RptyBridge = {
   getSettings: (): Promise<AppSettings> => ipcRenderer.invoke(IpcChannel.SettingsGet),
   updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> =>
     ipcRenderer.invoke(IpcChannel.SettingsSet, patch),
+
+  agentInfo: (): Promise<AgentInfo> => ipcRenderer.invoke(IpcChannel.AgentInfo),
+  agentChat: (options: AgentChatOptions): Promise<{ requestId: string; error?: string }> =>
+    ipcRenderer.invoke(IpcChannel.AgentChat, options),
+  agentCancel: (requestId: string): Promise<void> =>
+    ipcRenderer.invoke(IpcChannel.AgentCancel, requestId),
+  agentHistory: (
+    action: AgentHistoryAction,
+    sessionKey: string,
+    messages?: AgentMessage[]
+  ): Promise<AgentMessage[]> =>
+    ipcRenderer.invoke(IpcChannel.AgentHistory, action, sessionKey, messages),
+  onAgentChunk: subscribe<AgentChunkPayload>(IpcChannel.AgentChunk),
+  onAgentDone: subscribe<AgentDonePayload>(IpcChannel.AgentDone),
+
+  agentTaskStart: (options: AgentTaskOptions): Promise<{ taskId: string; error?: string }> =>
+    ipcRenderer.invoke(IpcChannel.AgentTaskStart, options),
+  agentTaskStop: (taskId: string): Promise<void> =>
+    ipcRenderer.invoke(IpcChannel.AgentTaskStop, taskId),
+  onAgentTaskEvent: subscribe<AgentTaskEvent>(IpcChannel.AgentTaskEvent),
+  onAgentCapture: subscribe<AgentCaptureRequest>(IpcChannel.AgentCaptureReq),
+  replyAgentCapture: (id: string, text: string): void =>
+    ipcRenderer.send(IpcChannel.AgentCaptureRep, id, text),
+  onAgentWrite: subscribe<AgentWriteRequest>(IpcChannel.AgentWriteReq),
+  replyAgentWrite: (id: string, ok: boolean, error?: string): void =>
+    ipcRenderer.send(IpcChannel.AgentWriteRep, id, { ok, error }),
+  onAgentConfirm: subscribe<AgentConfirmRequest>(IpcChannel.AgentConfirmReq),
+  replyAgentConfirm: (id: string, approved: boolean): void =>
+    ipcRenderer.send(IpcChannel.AgentConfirmRep, id, approved),
+
   onMenu: (handler: (command: MenuCommand, arg?: number) => void) => {
     const listener = (
       _event: Electron.IpcRendererEvent,

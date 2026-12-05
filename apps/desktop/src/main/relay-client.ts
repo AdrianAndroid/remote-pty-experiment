@@ -471,13 +471,6 @@ export class RelayClient {
     this.setStatus(this.phase)
   }
 
-  private enterPairLocal(): void {
-    if (!this.pair) return
-    this.pairOpen = true
-    this.activeNode = null
-    this.resyncSessions()
-  }
-
   private exitPairLocal(): void {
     this.pairOpen = false
     this.dropAllSessions()
@@ -1094,8 +1087,10 @@ export class RelayClient {
         // 走的是我自己还是对方：文案不一样（「你已离开」vs「某某离开了」）。
         const byMe = String(msg.by ?? '') === this.clientId
         this.leaveRoomLocal()
-        // 房间散了不等于配对散了：配对域里的终端还在，人别被踢回设备列表。
-        if (pairId && this.pair) this.enterPairLocal()
+        // 离开通话 = 回设备列表，不自动跳「配对桌面」。
+        // 配对关系还在（终端不杀），列表里那张「已配对」卡就是回去的入口；
+        // 以前这里自动 enterPairLocal，人会莫名其妙停在一块没有出口的桌面上。
+        void pairId
         this.setStatus(this.phase)
         this.handlers.onRoomClosed(reason, peerName, byMe)
         break
