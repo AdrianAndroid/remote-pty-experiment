@@ -184,6 +184,13 @@ export function TerminalPane({
     // 订阅建好之后再通知主进程「可以灌了」，这样攒住的快照和增量才有人接。
     window.rpty.ready(leafId)
 
+    // relay 重连（或房间重进）会把主进程那边的「这块画面已就绪」清掉，
+    // 之后所有字节都攒在 buffered 里不再推送 —— 表现就是画面停在最后一帧、键盘也没反应。
+    // 这个面板还活着，所以会话重新挂上时再报一次到，让流从断点接回来。
+    const offReadyAgain = window.rpty.onAdopted((payload) => {
+      if (payload.leafId === leafId) window.rpty.ready(leafId)
+    })
+
     const host = hostRef.current
     // 窗口拖拽/缩放时只等一帧再量：等到 120ms 会看到画面一顿一顿地追尺寸，
     // 而「行列没变就不发 SIGWINCH」已经挡住了多余的重排，不需要再压延迟。
@@ -203,6 +210,7 @@ export function TerminalPane({
     return () => {
       offData()
       offReset()
+      offReadyAgain()
       // 先告诉主进程「这块画面没了」，它才会把后续字节攒起来等下一块画面。
       window.rpty.unready(leafId)
       observer.disconnect()

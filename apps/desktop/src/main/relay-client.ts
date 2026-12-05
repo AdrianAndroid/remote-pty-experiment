@@ -1534,6 +1534,12 @@ export class RelayClient {
   }
 
   write(leafId: string, data: string): void {
+    // TEMP-DIAG 临时：查「键盘没反应」到底断在哪一步，验完删。
+    console.log(
+      `[diag-write] leaf=${leafId.slice(0, 6)} ro=${this.readOnly} has=${this.sessions.has(leafId)} ` +
+        `ws=${this.sessions.get(leafId)?.dataWs?.readyState ?? -1} pend=${this.sessions.get(leafId)?.pending.length ?? -1} ` +
+        `owned=${this.sessions.get(leafId)?.owned} st=${this.sessions.get(leafId)?.state} len=${data.length}`
+    )
     if (this.readOnly) return
     const session = this.sessions.get(leafId)
     if (!session) return
