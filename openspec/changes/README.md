@@ -22,6 +22,7 @@
 
 | 变更 | 未完成 |
 | --- | --- |
+| `add-sidebar-agent` | **只有设计，代码未开始**（M1–M5）。右侧 Agent 侧栏：读当前终端上下文、回填命令，全部在客户端内完成，`server/relay.py` 零改动 |
 | `one-package-install` | 给朋友的分发说明（Gatekeeper）、Windows 构建验证、把旧 launchd 说明从文档彻底删掉 |
 | `room-no-borrow-and-target-picker` | Ubuntu deb 用同一份代码重打、⌘T 默认落对方的真机点验 |
 | `client-identity-and-device-hints` | Ubuntu 旧包不含设备提示，等下次全量构建 |
