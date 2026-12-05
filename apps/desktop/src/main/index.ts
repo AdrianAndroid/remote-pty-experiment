@@ -44,7 +44,7 @@ import {
   savePairMemory,
   saveReadOnly
 } from './store'
-import { loadSettings, saveSettings } from './settings'
+import { loadHosts, loadSettings, saveHosts, saveSettings } from './settings'
 
 let win: BrowserWindow | null = null
 
@@ -513,6 +513,12 @@ function registerIpc(): void {
     return { ...current, agent: { ...current.agent, apiKey: '' } }
   })
   ipcMain.handle(IpcChannel.SettingsSet, (_event, patch) => saveSettings(patch ?? {}))
+
+  // 主机本：整份读 / 整份存。主进程只管落盘与 0600，内容由渲染层表单维护。
+  ipcMain.handle(IpcChannel.QueueHostsGet, () => loadHosts())
+  ipcMain.handle(IpcChannel.QueueHostsSave, (_event, list) =>
+    saveHosts(Array.isArray(list) ? list : [])
+  )
 
   // 侧栏 Agent：配置（密钥只回布尔）、对话、取消、历史。
   ipcMain.handle(IpcChannel.AgentInfo, (): AgentInfo => {

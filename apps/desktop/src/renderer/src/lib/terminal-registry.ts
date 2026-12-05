@@ -20,6 +20,11 @@ export function unregisterTerminal(leafId: string, term?: Terminal): void {
   registry.delete(leafId)
 }
 
+/** 拿实例本身：屏幕快照要用 buffer 的光标与反色信息，只有 tail 不够。 */
+export function getTerminal(leafId: string): Terminal | undefined {
+  return registry.get(leafId)
+}
+
 /** 读当前终端最后 lines 行纯文本（含空格排版，不带颜色/图片）。 */
 export function readTerminalTail(leafId: string, lines: number, maxBytes = 32 * 1024): string {
   const term = registry.get(leafId)
@@ -42,3 +47,4 @@ export function readTerminalTail(leafId: string, lines: number, maxBytes = 32 * 
   }
   return text.trim()
 }
+

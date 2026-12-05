@@ -699,7 +699,7 @@ test('R9 渲染层拿不到 apiKey 明文：settings:get 必须脱敏', () => {
 // ================================================================ R10 命令执行
 
 test('R10 执行走 window.rpty.write：命令 + \r 一次性写下去，只读时回执拒绝', () => {
-  const panel = readSource('src/renderer/src/components/agent-panel.tsx')
+  const panel = readSource('src/renderer/src/components/agent-chat.tsx')
   assert.match(panel, /window\.rpty\.write\(req\.leafId, req\.data\)/)
   assert.match(panel, /replyAgentWrite\(req\.id, false, '只读模式禁止写入'\)/)
   assert.match(panel, /replyAgentWrite\(req\.id, true\)/)
@@ -709,7 +709,7 @@ test('R10 执行走 window.rpty.write：命令 + \r 一次性写下去，只读�
 })
 
 test('R10 危险/写命令必须经过确认层，拒绝后不再重试', () => {
-  const panel = readSource('src/renderer/src/components/agent-panel.tsx')
+  const panel = readSource('src/renderer/src/components/agent-chat.tsx')
   assert.match(panel, /onAgentConfirm/)
   assert.match(panel, /允许执行/)
   assert.match(panel, /replyAgentConfirm\(confirmReq\.id, approved\)/)
@@ -718,7 +718,7 @@ test('R10 危险/写命令必须经过确认层，拒绝后不再重试', () => 
 })
 
 test('R10 对方共享终端每步确认，并且提示会显示在对方窗口', () => {
-  const panel = readSource('src/renderer/src/components/agent-panel.tsx')
+  const panel = readSource('src/renderer/src/components/agent-chat.tsx')
   assert.match(panel, /对方终端，执行会显示在对方的窗口里/)
   assert.match(panel, /对方机器/)
   const policy = readSource('src/shared/command-policy.ts')
@@ -729,14 +729,14 @@ test('R10 对方共享终端每步确认，并且提示会显示在对方窗口'
 // ================================================================ R11 交互
 
 test('R11 输入框 Enter 发送、Shift+Enter 换行；无 key 禁用发送', () => {
-  const panel = readSource('src/renderer/src/components/agent-panel.tsx')
+  const panel = readSource('src/renderer/src/components/agent-chat.tsx')
   assert.match(panel, /e\.key === 'Enter' && !e\.shiftKey/)
   assert.match(panel, /e\.preventDefault\(\)\s*send\(\)/)
   assert.match(panel, /disabled=\{!input\.trim\(\) \|\| !info\?\.hasKey\}/)
 })
 
 test('R11 上下文由主进程按需取，行数取设置里的 contextLines', () => {
-  const panel = readSource('src/renderer/src/components/agent-panel.tsx')
+  const panel = readSource('src/renderer/src/components/agent-chat.tsx')
   assert.match(panel, /onAgentCapture/)
   assert.match(panel, /readTerminalTail\(req\.leafId, req\.lines \|\| 200\)/)
   assert.match(panel, /contextLines: info\?\.contextLines \?\? 300/)
@@ -766,7 +766,7 @@ test('R11 侧栏只在工作区渲染，列表/连接页不出现', () => {
 })
 
 test('R11 切标签会清空任务卡与在途状态，并重载该会话历史', () => {
-  const panel = readSource('src/renderer/src/components/agent-panel.tsx')
+  const panel = readSource('src/renderer/src/components/agent-chat.tsx')
   assert.match(panel, /setActiveId\(''\)/)
   assert.match(panel, /setTasks\(\[\]\)/)
   assert.match(panel, /agentHistory\('load', sessionKey\)/)
@@ -775,7 +775,7 @@ test('R11 切标签会清空任务卡与在途状态，并重载该会话历史'
 // ================================================================ R12 任务卡
 
 test('R12 任务卡渲染每一步：风险标签、命令、可折叠输出、执行中转圈', () => {
-  const panel = readSource('src/renderer/src/components/agent-panel.tsx')
+  const panel = readSource('src/renderer/src/components/agent-chat.tsx')
   assert.match(panel, /className="agent__step"/)
   assert.match(panel, /riskLabel\(s\)/)
   assert.match(panel, /<code className="agent__step-cmd">/)
@@ -784,7 +784,7 @@ test('R12 任务卡渲染每一步：风险标签、命令、可折叠输出、�
 })
 
 test('R12 任务状态用中文徽标，失败/中止写明原因', () => {
-  const panel = readSource('src/renderer/src/components/agent-panel.tsx')
+  const panel = readSource('src/renderer/src/components/agent-chat.tsx')
   assert.match(panel, /running: '执行中'/)
   assert.match(panel, /'awaiting-confirm': '等你确认'/)
   assert.match(panel, /aborted: '已停止'/)
@@ -792,7 +792,7 @@ test('R12 任务状态用中文徽标，失败/中止写明原因', () => {
 })
 
 test('R12 停止按钮先 Ctrl-C 再停循环，删掉的是旧建议卡的二次确认', () => {
-  const panel = readSource('src/renderer/src/components/agent-panel.tsx')
+  const panel = readSource('src/renderer/src/components/agent-chat.tsx')
   assert.match(panel, /if \(running\) window\.rpty\.write\(leafId, '\\x03'\)/)
   assert.match(panel, /agentTaskStop\(id\)/)
   assert.doesNotMatch(panel, /确定执行这条命令？/, '任务卡由 Agent 执行，不再靠人点建议卡')

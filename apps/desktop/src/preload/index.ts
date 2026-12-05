@@ -17,6 +17,7 @@ import type {
   AgentWriteRequest,
   AppSettings,
   ConfigInfo,
+  HostEntry,
   MenuCommand,
   RelayConfig,
   RelayStatus,
@@ -89,6 +90,10 @@ const bridge: RptyBridge = {
   // 主进程说一句就走（比如"已新建客户端"），渲染层拿 Toast 显示，不弹模态框。
   onNotice: subscribe<string>(IpcChannel.AppNotice),
   getSettings: (): Promise<AppSettings> => ipcRenderer.invoke(IpcChannel.SettingsGet),
+  queueHosts: (): Promise<HostEntry[]> => ipcRenderer.invoke(IpcChannel.QueueHostsGet),
+  queueHostsSave: (list: HostEntry[]): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke(IpcChannel.QueueHostsSave, list),
+
   updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> =>
     ipcRenderer.invoke(IpcChannel.SettingsSet, patch),
 

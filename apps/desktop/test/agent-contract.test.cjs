@@ -73,7 +73,7 @@ test('AgentInfo 不泄漏 apiKey 明文', () => {
 })
 
 test('执行层只走既有写入链路，且三个回执都接上', () => {
-  const panel = readSource('src/renderer/src/components/agent-panel.tsx')
+  const panel = readSource('src/renderer/src/components/agent-chat.tsx')
 
   assert.match(panel, /window\.rpty\.write\(req\.leafId/, '写终端必须复用既有 session:write 链路')
   assert.doesNotMatch(panel, /ipcRenderer/, '渲染层不应该直接碰 IPC')

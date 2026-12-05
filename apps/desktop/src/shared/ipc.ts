@@ -112,7 +112,11 @@ export const IpcChannel = {
   AgentWriteReq: 'agent:write-req',
   AgentWriteRep: 'agent:write-rep',
   AgentConfirmReq: 'agent:confirm-req',
-  AgentConfirmRep: 'agent:confirm-rep'
+  AgentConfirmRep: 'agent:confirm-rep',
+
+  /** 主机本（队列页签用）：读 / 存一份本地列表，主进程负责落盘与 0600 */
+  QueueHostsGet: 'queue:hosts-get',
+  QueueHostsSave: 'queue:hosts-save'
 } as const
 
 export type MenuCommand =
@@ -307,9 +311,41 @@ export interface AgentInfo {
   collapsed: boolean
 }
 
+/**
+ * 队列 / 主机本设置。
+ *
+ * 这里的模型调用量为零：队列靠本地规则驱动，所以这几个值只是阈值与命令文本。
+ */
+export interface QueueSettings {
+  /** 共享机器上把 CLI 拉起来的命令，带参数或别名都行 */
+  sharedStartCommand: string
+  /** 屏幕多久没动就算卡住（毫秒） */
+  stallTimeoutMs: number
+  /** v1「对话」页签是否显示；默认关，代码留着 */
+  showLegacyChat: boolean
+}
+
+/**
+ * 主机本一条。密码是明文（用户决策，2026-12-06）：
+ * 落盘在 userData/hosts.json，权限 0600，日志里一律打 ***。
+ */
+export interface HostEntry {
+  id: string
+  alias: string
+  host: string
+  port: number
+  user: string
+  password: string
+  /** 远端项目目录，写进开场话 */
+  remotePath: string
+  /** 恢复时打进 CLI 输入框的那句话，支持 ${host} ${port} ${user} ${password} ${remotePath} */
+  openingLine: string
+}
+
 export interface AppSettings {
   proxy: ProxySettings
   agent: AgentSettings
+  queue: QueueSettings
 }
 
 export interface AgentChatOptions {
@@ -585,7 +621,15 @@ export interface RptyBridge {
 
   /** 应用设置：代理等。改完对之后新开的终端生效。agent 可按字段局部更新。 */
   getSettings(): Promise<AppSettings>
-  updateSettings(patch: { proxy?: Partial<ProxySettings>; agent?: Partial<AgentSettings> }): Promise<AppSettings>
+  updateSettings(patch: {
+    proxy?: Partial<ProxySettings>
+    agent?: Partial<AgentSettings>
+    queue?: Partial<QueueSettings>
+  }): Promise<AppSettings>
+
+  /** 主机本：整份读 / 整份存（列表很短，不做增量） */
+  queueHosts(): Promise<HostEntry[]>
+  queueHostsSave(list: HostEntry[]): Promise<{ ok: boolean; error?: string }>
 
   /** 侧栏 Agent：配置（不含密钥明文）、对话、取消、历史 */
   agentInfo(): Promise<AgentInfo>
