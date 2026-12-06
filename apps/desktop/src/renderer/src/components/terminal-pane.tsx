@@ -21,7 +21,6 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal } from '@xterm/xterm'
 import { installKeyPolicy } from '../lib/key-policy'
-import { markHumanInput } from '../lib/queue-engine'
 import { registerTerminal, unregisterTerminal } from '../lib/terminal-registry'
 import { TERMINAL_OPTIONS } from '../lib/terminal-options'
 
@@ -162,8 +161,6 @@ export function TerminalPane({
 
     installKeyPolicy(term)
     term.onData((data) => {
-      // 真人按键：队列要立刻让位。队列自己打字走 window.rpty.write，不经过这里。
-      markHumanInput()
       window.rpty.write(leafId, data)
     })
     term.onResize(({ cols, rows }) => window.rpty.resize(leafId, cols, rows))

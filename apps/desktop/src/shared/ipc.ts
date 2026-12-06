@@ -114,9 +114,17 @@ export const IpcChannel = {
   AgentConfirmReq: 'agent:confirm-req',
   AgentConfirmRep: 'agent:confirm-rep',
 
-  /** 主机本（队列页签用）：读 / 存一份本地列表，主进程负责落盘与 0600 */
-  QueueHostsGet: 'queue:hosts-get',
-  QueueHostsSave: 'queue:hosts-save'
+  /** 侧栏「脑」：读状态 / 存灵魂 / 删记忆条目 / 总结终端 / 写提示词 */
+  BrainGet: 'brain:get',
+  BrainSoul: 'brain:soul',
+  BrainEntryDelete: 'brain:entry-delete',
+  BrainSummarize: 'brain:summarize',
+  /** 写提示词要一两分钟：改成流式，边写边显示，不然界面只能干等 */
+  BrainDraft: 'brain:draft',
+  BrainChunk: 'brain:chunk',
+  BrainDone: 'brain:done',
+  /** 对话整份存回（一屏几十条，不做增量） */
+  BrainChatSave: 'brain:chat-save'
 } as const
 
 export type MenuCommand =
@@ -295,6 +303,8 @@ export interface AgentSettings {
   systemPrompt: string
   /** 读当前终端最后多少行，0 = 关 */
   contextLines: number
+  /** v1「对话」入口是否显示（写/记忆已是主界面，默认关） */
+  showLegacyChat: boolean
   /** 侧栏宽度 / 折叠 */
   width: number
   collapsed: boolean
@@ -311,41 +321,9 @@ export interface AgentInfo {
   collapsed: boolean
 }
 
-/**
- * 队列 / 主机本设置。
- *
- * 这里的模型调用量为零：队列靠本地规则驱动，所以这几个值只是阈值与命令文本。
- */
-export interface QueueSettings {
-  /** 共享机器上把 CLI 拉起来的命令，带参数或别名都行 */
-  sharedStartCommand: string
-  /** 屏幕多久没动就算卡住（毫秒） */
-  stallTimeoutMs: number
-  /** v1「对话」页签是否显示；默认关，代码留着 */
-  showLegacyChat: boolean
-}
-
-/**
- * 主机本一条。密码是明文（用户决策，2026-12-06）：
- * 落盘在 userData/hosts.json，权限 0600，日志里一律打 ***。
- */
-export interface HostEntry {
-  id: string
-  alias: string
-  host: string
-  port: number
-  user: string
-  password: string
-  /** 远端项目目录，写进开场话 */
-  remotePath: string
-  /** 恢复时打进 CLI 输入框的那句话，支持 ${host} ${port} ${user} ${password} ${remotePath} */
-  openingLine: string
-}
-
 export interface AppSettings {
   proxy: ProxySettings
   agent: AgentSettings
-  queue: QueueSettings
 }
 
 export interface AgentChatOptions {
@@ -381,6 +359,102 @@ export interface AgentMessage {
   role: 'user' | 'assistant' | 'system'
   content: string
   ts: number
+}
+
+// ---------------------------------------------------------------- 侧栏「脑」
+
+/**
+ * 一条记忆：结论 + 关键原文。
+ *
+ * 为什么不是自由文本：原文（命令、报错、路径）是复现的依据，
+ * 而结论是"我下次该记得什么"。两样分开存，合并/删除时才不会互相连坐。
+ */
+export interface BrainEntry {
+  id: string
+  at: number
+  /** 一句话结论 */
+  title: string
+  /** 关键原文：命令、报错尾部、改动文件 */
+  body: string
+}
+
+/**
+ * 一个终端的大脑状态。按 sessionKey 分，各管各的，不跨终端继承。
+ *
+ * `cwd` / `machine` 是"这个终端现在在哪"，属于当前态，每轮从渲染层刷进来；
+ * `entries` 才是历史，只增不减（超量自动合并）。
+ */
+/** 一句对话。kind 决定侧栏怎么画它：prompt 带复制按钮，summary 带条目样式。 */
+export interface BrainChatItem {
+  id: string
+  kind: 'user' | 'reply' | 'prompt' | 'summary'
+  text: string
+  at: number
+}
+
+export interface BrainState {
+  /** 全局灵魂设定：机器、IP、密码、路径、规矩。所有终端共用一份。 */
+  soul: string
+  label: string
+  cwd: string
+  machine: string
+  entries: BrainEntry[]
+  /** 这个终端的对话（一对一，关掉客户端再开还在） */
+  chat: BrainChatItem[]
+  updatedAt: number
+}
+
+export interface BrainSummarizeRequest {
+  terminalKey: string
+  label: string
+  cwd: string
+  machine: string
+  /** 终端回滚缓冲里的纯文本（含历史，渲染层取好带过来） */
+  screen: string
+  /** 用户额外叮嘱，比如"只记接口相关的" */
+  instruction?: string
+}
+
+export interface BrainSummarizeResult {
+  ok: boolean
+  error?: string
+  /** 给人看的总结（显示在对话里） */
+  summary?: string
+  /** 本次新增的条目 */
+  added?: BrainEntry[]
+  /** 写完之后该终端的全部条目 */
+  entries?: BrainEntry[]
+}
+
+export interface BrainDraftRequest {
+  terminalKey: string
+  /** 用户的一句话灵感 */
+  idea: string
+  cwd: string
+  machine: string
+  label: string
+  /** 屏幕最近若干行，让提示词能对上现在的进度；可空 */
+  screen?: string
+}
+
+export interface BrainDraftResult {
+  ok: boolean
+  error?: string
+  /** 可以直接粘进终端 CLI 的提示词正文 */
+  text?: string
+}
+
+export interface BrainChunkPayload {
+  requestId: string
+  delta: string
+}
+
+export interface BrainDonePayload {
+  requestId: string
+  ok: boolean
+  error?: string
+  /** 全文（渲染层以它为准落盘，避免增量拼接丢字） */
+  text?: string
 }
 
 // ---------------------------------------------------------------- 任务式执行
@@ -624,12 +698,7 @@ export interface RptyBridge {
   updateSettings(patch: {
     proxy?: Partial<ProxySettings>
     agent?: Partial<AgentSettings>
-    queue?: Partial<QueueSettings>
   }): Promise<AppSettings>
-
-  /** 主机本：整份读 / 整份存（列表很短，不做增量） */
-  queueHosts(): Promise<HostEntry[]>
-  queueHostsSave(list: HostEntry[]): Promise<{ ok: boolean; error?: string }>
 
   /** 侧栏 Agent：配置（不含密钥明文）、对话、取消、历史 */
   agentInfo(): Promise<AgentInfo>
@@ -642,6 +711,16 @@ export interface RptyBridge {
   ): Promise<AgentMessage[]>
   onAgentChunk(handler: (payload: AgentChunkPayload) => void): () => void
   onAgentDone(handler: (payload: AgentDonePayload) => void): () => void
+
+  /** 侧栏「脑」：状态 / 灵魂 / 删记忆 / 总结 / 写提示词 */
+  brainGet(terminalKey: string): Promise<BrainState>
+  brainSaveSoul(soul: string): Promise<{ ok: boolean; error?: string }>
+  brainDeleteEntry(terminalKey: string, id: string): Promise<BrainEntry[]>
+  brainSummarize(req: BrainSummarizeRequest): Promise<BrainSummarizeResult>
+  brainDraft(req: BrainDraftRequest): Promise<{ requestId: string; error?: string }>
+  onBrainChunk(handler: (payload: BrainChunkPayload) => void): () => void
+  onBrainDone(handler: (payload: BrainDonePayload) => void): () => void
+  brainChatSave(terminalKey: string, chat: BrainChatItem[]): Promise<BrainChatItem[]>
 
   /** 任务式执行：工具闭环（读终端 → 写终端 → 等结果） */
   agentTaskStart(options: AgentTaskOptions): Promise<{ taskId: string; error?: string }>

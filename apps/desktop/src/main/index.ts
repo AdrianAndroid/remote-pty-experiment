@@ -15,6 +15,9 @@ import type {
   AgentInfo,
   AgentMessage,
   AgentTaskOptions,
+  BrainChatItem,
+  BrainDraftRequest,
+  BrainSummarizeRequest,
   MenuCommand,
   RelayConfig
 } from '../shared/ipc'
@@ -28,6 +31,14 @@ import {
 } from './agent'
 import { startTask, stopAllTasks, stopTask } from './agent-task'
 import { stopAgentHost, syncAgentHost } from './agent-host'
+import {
+  brainDeleteEntry,
+  brainDraft,
+  brainGet,
+  brainSaveChat,
+  brainSaveSoul,
+  brainSummarize
+} from './brain'
 import { RelayClient } from './relay-client'
 import {
   initProfile,
@@ -44,7 +55,7 @@ import {
   savePairMemory,
   saveReadOnly
 } from './store'
-import { loadHosts, loadSettings, saveHosts, saveSettings } from './settings'
+import { loadSettings, saveSettings } from './settings'
 
 let win: BrowserWindow | null = null
 
@@ -514,10 +525,26 @@ function registerIpc(): void {
   })
   ipcMain.handle(IpcChannel.SettingsSet, (_event, patch) => saveSettings(patch ?? {}))
 
-  // 主机本：整份读 / 整份存。主进程只管落盘与 0600，内容由渲染层表单维护。
-  ipcMain.handle(IpcChannel.QueueHostsGet, () => loadHosts())
-  ipcMain.handle(IpcChannel.QueueHostsSave, (_event, list) =>
-    saveHosts(Array.isArray(list) ? list : [])
+  // 侧栏「脑」：状态 / 灵魂 / 删记忆 / 总结 / 提示词。
+  // 全部只读终端 + 只写 brain.json，不往 PTY 写任何字节。
+  ipcMain.handle(IpcChannel.BrainGet, (_event, terminalKey: string) =>
+    brainGet(String(terminalKey || ''))
+  )
+  ipcMain.handle(IpcChannel.BrainSoul, (_event, soul: string) => brainSaveSoul(String(soul ?? '')))
+  ipcMain.handle(IpcChannel.BrainEntryDelete, (_event, terminalKey: string, id: string) =>
+    brainDeleteEntry(String(terminalKey || ''), String(id || ''))
+  )
+  ipcMain.handle(IpcChannel.BrainSummarize, (_event, req: BrainSummarizeRequest) =>
+    brainSummarize(req)
+  )
+  ipcMain.handle(IpcChannel.BrainDraft, (_event, req: BrainDraftRequest) =>
+    brainDraft(req, (channel, payload) => {
+      // brain.ts 用短名，这里映射到渲染层订阅的完整通道。
+      send(channel === 'chunk' ? IpcChannel.BrainChunk : IpcChannel.BrainDone, payload)
+    })
+  )
+  ipcMain.handle(IpcChannel.BrainChatSave, (_event, terminalKey: string, chat: BrainChatItem[]) =>
+    brainSaveChat(String(terminalKey || ''), Array.isArray(chat) ? chat : [])
   )
 
   // 侧栏 Agent：配置（密钥只回布尔）、对话、取消、历史。

@@ -16,8 +16,15 @@ import type {
   AgentTaskOptions,
   AgentWriteRequest,
   AppSettings,
+  BrainDraftRequest,
+  BrainChatItem,
+  BrainChunkPayload,
+  BrainDonePayload,
+  BrainEntry,
+  BrainState,
+  BrainSummarizeRequest,
+  BrainSummarizeResult,
   ConfigInfo,
-  HostEntry,
   MenuCommand,
   RelayConfig,
   RelayStatus,
@@ -90,9 +97,20 @@ const bridge: RptyBridge = {
   // 主进程说一句就走（比如"已新建客户端"），渲染层拿 Toast 显示，不弹模态框。
   onNotice: subscribe<string>(IpcChannel.AppNotice),
   getSettings: (): Promise<AppSettings> => ipcRenderer.invoke(IpcChannel.SettingsGet),
-  queueHosts: (): Promise<HostEntry[]> => ipcRenderer.invoke(IpcChannel.QueueHostsGet),
-  queueHostsSave: (list: HostEntry[]): Promise<{ ok: boolean; error?: string }> =>
-    ipcRenderer.invoke(IpcChannel.QueueHostsSave, list),
+  brainGet: (terminalKey: string): Promise<BrainState> =>
+    ipcRenderer.invoke(IpcChannel.BrainGet, terminalKey),
+  brainSaveSoul: (soul: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke(IpcChannel.BrainSoul, soul),
+  brainDeleteEntry: (terminalKey: string, id: string): Promise<BrainEntry[]> =>
+    ipcRenderer.invoke(IpcChannel.BrainEntryDelete, terminalKey, id),
+  brainSummarize: (req: BrainSummarizeRequest): Promise<BrainSummarizeResult> =>
+    ipcRenderer.invoke(IpcChannel.BrainSummarize, req),
+  brainDraft: (req: BrainDraftRequest): Promise<{ requestId: string; error?: string }> =>
+    ipcRenderer.invoke(IpcChannel.BrainDraft, req),
+  onBrainChunk: subscribe<BrainChunkPayload>(IpcChannel.BrainChunk),
+  onBrainDone: subscribe<BrainDonePayload>(IpcChannel.BrainDone),
+  brainChatSave: (terminalKey: string, chat: BrainChatItem[]): Promise<BrainChatItem[]> =>
+    ipcRenderer.invoke(IpcChannel.BrainChatSave, terminalKey, chat),
 
   updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> =>
     ipcRenderer.invoke(IpcChannel.SettingsSet, patch),

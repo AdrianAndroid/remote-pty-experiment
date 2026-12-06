@@ -249,26 +249,135 @@ function systemPrompt(): string {
   return base
 }
 
-/** 不带流的一次性调用，用于摘要/记忆提炼；失败返回空串，不影响主流程。 */
-async function completeOnce(messages: AgentMessage[], maxTokens = 400): Promise<string> {
+/**
+ * 不带流的一次性调用，用于摘要/记忆提炼；失败返回空串，不影响主流程。
+ *
+ * 侧栏「脑」也用它：灵魂/记忆/提示词三处都不需要流式。
+ */
+export async function completeOnce(
+  messages: AgentMessage[],
+  maxTokens = 400,
+  timeoutMs = 20000
+): Promise<string> {
+  const r = await completeOnceEx(messages, maxTokens, timeoutMs)
+  return r.text
+}
+
+/**
+ * 带失败原因的一次性调用。
+ *
+ * 侧栏「脑」必须把失败说清楚：用户点一下没反应，最次的体验就是"不知道为啥"。
+ * 这里把 HTTP 状态、网络错误、超时分开报，界面上直接显示。
+ */
+export async function completeOnceEx(
+  messages: AgentMessage[],
+  maxTokens = 400,
+  timeoutMs = 60000
+): Promise<{ text: string; error?: string }> {
   const cfg = loadSettings().agent
   const local = cfg.apiKey ? null : loadLocalServices().newApi
   const baseUrl = normalizeBaseUrl(cfg.baseUrl || local?.baseUrl || '')
   const key = cfg.apiKey || local?.apiKey || ''
   const model = cfg.model || local?.model || ''
-  if (!baseUrl || !key || !model) return ''
+  if (!baseUrl || !key || !model) return { text: '', error: '先在设置里填 baseUrl、apiKey 和 model' }
   try {
     const res = await fetch(baseUrl, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ model, stream: false, max_tokens: maxTokens, messages }),
-      signal: AbortSignal.timeout(20000)
+      signal: AbortSignal.timeout(timeoutMs)
     })
-    if (!res.ok) return ''
+    if (!res.ok) {
+      const text = (await res.text().catch(() => '')).slice(0, 200)
+      return { text: '', error: errorMessage(res.status, text) }
+    }
     const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> }
-    return json.choices?.[0]?.message?.content?.trim() ?? ''
-  } catch {
-    return ''
+    const text = json.choices?.[0]?.message?.content?.trim() ?? ''
+    return text ? { text } : { text: '', error: '模型返回了空内容，再试一次' }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    const timeout = /abort|timeout/i.test(msg)
+    return { text: '', error: timeout ? `模型 ${Math.round(timeoutMs / 1000)} 秒没返回完` : msg }
+  }
+}
+
+/**
+ * 流式一次性调用（侧面「脑」写提示词用）。
+ *
+ * 为什么必须流式：这个模型写 4000 字要三分钟，同步等就是干瞪眼。
+ * 这里每来一段就回调一次，界面边写边显示，超时也按"已经写出来的"算。
+ */
+export async function streamOnce(
+  messages: AgentMessage[],
+  maxTokens: number,
+  onDelta: (delta: string) => void,
+  timeoutMs = 240000
+): Promise<{ text: string; error?: string }> {
+  const cfg = loadSettings().agent
+  const local = cfg.apiKey ? null : loadLocalServices().newApi
+  const baseUrl = normalizeBaseUrl(cfg.baseUrl || local?.baseUrl || '')
+  const key = cfg.apiKey || local?.apiKey || ''
+  const model = cfg.model || local?.model || ''
+  if (!baseUrl || !key || !model) return { text: '', error: '先在设置里填 baseUrl、apiKey 和 model' }
+
+  try {
+    const res = await fetch(baseUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, stream: true, max_tokens: maxTokens, messages }),
+      signal: AbortSignal.timeout(timeoutMs)
+    })
+    if (!res.ok) {
+      const text = (await res.text().catch(() => '')).slice(0, 200)
+      return { text: '', error: errorMessage(res.status, text) }
+    }
+    if (!res.body) return { text: '', error: '模型服务没有返回数据流' }
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let full = ''
+    let finished = false
+
+    const applyLine = (raw: string): boolean => {
+      const line = raw.trim()
+      if (!line.startsWith('data:')) return true
+      const data = line.slice(5).trim()
+      if (data === '[DONE]') return false
+      try {
+        const json = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string } }> }
+        const delta = json.choices?.[0]?.delta?.content
+        if (delta) {
+          full += delta
+          onDelta(delta)
+        }
+      } catch {
+        // 半个 JSON 分片：忽略。
+      }
+      return true
+    }
+
+    stream: while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+      for (const raw of lines) {
+        if (!applyLine(raw)) {
+          finished = true
+          break stream
+        }
+      }
+    }
+    if (!finished && buffer.trim()) applyLine(buffer)
+
+    if (!full.trim()) return { text: '', error: '模型返回了空内容，再试一次' }
+    return { text: full }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    const timeout = /abort|timeout/i.test(msg)
+    return { text: '', error: timeout ? '模型太久没返回完，先断开' : msg }
   }
 }
 

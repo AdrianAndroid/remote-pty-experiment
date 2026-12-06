@@ -1,43 +1,41 @@
 /**
  * 右侧侧栏（壳）。
  *
- * 2026-12-06 起它的主身份变了：不是「聊天助手」，而是**替人敲键盘的打字工**。
- * 默认页签是队列，主机本是断线后的重启器；v1 的对话能力留在 `showLegacyChat` 后面。
+ * 2026-12-06 起它的身份是**一个只读的脑**：
+ * 每个终端一段独立对话，读屏幕、写记忆、生成可粘贴的提示词。
+ * 它不往终端写任何字节 —— 队列版（替人敲键盘）与主机本已被移除。
  *
- * 这个文件只管三件事：宽度/折叠、页签切换、把设置读进来。
- * 业务判定在 lib/queue-engine.ts，屏幕识别在 lib/screen.ts。
+ * 这个文件只管壳：宽度 / 折叠 / 设置读取，内容全在 agent-brain.tsx。
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { AgentInfo, AppSettings } from '../../../shared/ipc'
+import type { AgentInfo } from '../../../shared/ipc'
+import { BrainPanel } from './agent-brain'
 import { ChatTab } from './agent-chat'
-import { HostsTab } from './agent-hosts'
-import { QueueTab } from './agent-queue'
 
 interface AgentPanelProps {
   sessionKey: string
   leafId: string
   title: string
+  machine?: string
   owned: boolean
   readOnly: boolean
   toggleSignal: number
   onNotice: (text: string) => void
 }
 
-type TabKey = 'queue' | 'hosts' | 'chat'
-
 export function AgentPanel({
   sessionKey,
   leafId,
   title,
+  machine,
   owned,
   readOnly,
   toggleSignal,
   onNotice
 }: AgentPanelProps): React.JSX.Element {
   const [info, setInfo] = useState<AgentInfo | null>(null)
-  const [settings, setSettings] = useState<AppSettings | null>(null)
-  const [tab, setTab] = useState<TabKey>('queue')
+  const [legacy, setLegacy] = useState(false)
   const [collapsed, setCollapsed] = useState(false)
   const [width, setWidth] = useState(360)
 
@@ -47,7 +45,7 @@ export function AgentPanel({
       setCollapsed(v.collapsed)
       setWidth(Math.max(320, v.width))
     })
-    void window.rpty.getSettings().then(setSettings)
+    void window.rpty.getSettings().then((v) => setLegacy(v.agent.showLegacyChat))
   }, [])
 
   const firstToggle = useRef(true)
@@ -106,46 +104,23 @@ export function AgentPanel({
     )
   }
 
-  const legacy = settings?.queue.showLegacyChat ?? false
-  const active: TabKey = tab === 'chat' && !legacy ? 'queue' : tab
-
   return (
     <aside className="agent" style={{ width }}>
       <div className="agent__grip" onPointerDown={startResize} title="拖动调整宽度" />
 
       <div className="cop__head">
-        <div className="cop__tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            className="cop__tab"
-            data-on={active === 'queue'}
-            onClick={() => setTab('queue')}
-          >
-            队列
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="cop__tab"
-            data-on={active === 'hosts'}
-            onClick={() => setTab('hosts')}
-          >
-            主机
-          </button>
-          {legacy && (
-            <button
-              type="button"
-              role="tab"
-              className="cop__tab"
-              data-on={active === 'chat'}
-              onClick={() => setTab('chat')}
-            >
-              对话
-            </button>
-          )}
-        </div>
         <span className="agent__dot" data-on={Boolean(info?.hasKey)} title={info?.model || '未配置模型'} />
+        <span className="agent__model">{info?.model || '未配置模型'}</span>
+        {legacy && (
+          <button
+            type="button"
+            className="agent__icon"
+            title="旧版对话（v1）"
+            onClick={() => setLegacy(false)}
+          >
+            旧
+          </button>
+        )}
         <button
           type="button"
           className="agent__icon"
@@ -159,24 +134,7 @@ export function AgentPanel({
         </button>
       </div>
 
-      {active === 'queue' && (
-        <QueueTab
-          leafId={leafId}
-          readOnly={readOnly}
-          stallTimeoutMs={settings?.queue.stallTimeoutMs ?? 20000}
-          onNotice={onNotice}
-        />
-      )}
-      {active === 'hosts' && (
-        <HostsTab
-          leafId={leafId}
-          startCommand={settings?.queue.sharedStartCommand ?? 'claude'}
-          stallTimeoutMs={settings?.queue.stallTimeoutMs ?? 20000}
-          showLegacyChat={legacy}
-          onNotice={onNotice}
-        />
-      )}
-      {active === 'chat' && (
+      {legacy ? (
         <ChatTab
           sessionKey={sessionKey}
           leafId={leafId}
@@ -184,6 +142,14 @@ export function AgentPanel({
           owned={owned}
           readOnly={readOnly}
           info={info}
+          onNotice={onNotice}
+        />
+      ) : (
+        <BrainPanel
+          sessionKey={sessionKey}
+          leafId={leafId}
+          title={title}
+          machine={machine || ''}
           onNotice={onNotice}
         />
       )}

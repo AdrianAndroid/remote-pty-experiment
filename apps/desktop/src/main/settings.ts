@@ -14,13 +14,7 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 
-import type {
-  AgentSettings,
-  AppSettings,
-  HostEntry,
-  ProxySettings,
-  QueueSettings
-} from '../shared/ipc'
+import type { AgentSettings, AppSettings, ProxySettings } from '../shared/ipc'
 
 const DEFAULTS: AppSettings = {
   proxy: {
@@ -35,13 +29,9 @@ const DEFAULTS: AppSettings = {
     model: '',
     systemPrompt: '',
     contextLines: 300,
+    showLegacyChat: false,
     width: 340,
     collapsed: false
-  },
-  queue: {
-    sharedStartCommand: 'claude',
-    stallTimeoutMs: 20000,
-    showLegacyChat: false
   }
 }
 
@@ -99,25 +89,10 @@ function normalizeAgent(raw: unknown, base: AgentSettings): AgentSettings {
     model: typeof item.model === 'string' ? item.model.trim() : base.model,
     systemPrompt: typeof item.systemPrompt === 'string' ? item.systemPrompt : base.systemPrompt,
     contextLines: num(item.contextLines, base.contextLines, 0, 800),
+    showLegacyChat:
+      typeof item.showLegacyChat === 'boolean' ? item.showLegacyChat : base.showLegacyChat,
     width: num(item.width, base.width, 280, 520),
     collapsed: typeof item.collapsed === 'boolean' ? item.collapsed : base.collapsed
-  }
-}
-
-function normalizeQueue(raw: unknown, base: QueueSettings): QueueSettings {
-  const item = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>
-  const stall = Number(item.stallTimeoutMs)
-  return {
-    sharedStartCommand:
-      typeof item.sharedStartCommand === 'string' && item.sharedStartCommand.trim()
-        ? item.sharedStartCommand.trim()
-        : base.sharedStartCommand,
-    // 5s–5min：再小会把正常思考误判成卡住，再大就等于没有兜底。
-    stallTimeoutMs: Number.isFinite(stall)
-      ? Math.min(300000, Math.max(5000, Math.round(stall)))
-      : base.stallTimeoutMs,
-    showLegacyChat:
-      typeof item.showLegacyChat === 'boolean' ? item.showLegacyChat : base.showLegacyChat
   }
 }
 
@@ -125,8 +100,7 @@ export function loadSettings(): AppSettings {
   const raw = readRaw()
   return {
     proxy: normalizeProxy(raw.proxy, DEFAULTS.proxy),
-    agent: normalizeAgent(raw.agent, DEFAULTS.agent),
-    queue: normalizeQueue(raw.queue, DEFAULTS.queue)
+    agent: normalizeAgent(raw.agent, DEFAULTS.agent)
   }
 }
 
@@ -134,7 +108,6 @@ export function loadSettings(): AppSettings {
 export function saveSettings(patch: {
   proxy?: Partial<ProxySettings>
   agent?: Partial<AgentSettings>
-  queue?: Partial<QueueSettings>
 }): AppSettings {
   const current = loadSettings()
   const agentPatch = patch.agent as Record<string, unknown> | undefined
@@ -147,8 +120,7 @@ export function saveSettings(patch: {
     proxy: patch.proxy ? normalizeProxy({ ...current.proxy, ...patch.proxy }, current.proxy) : current.proxy,
     agent: patch.agent
       ? normalizeAgent({ ...current.agent, ...mergedAgent }, current.agent)
-      : current.agent,
-    queue: patch.queue ? normalizeQueue({ ...current.queue, ...patch.queue }, current.queue) : current.queue
+      : current.agent
   }
   const file = settingsPath()
   try {
@@ -195,44 +167,4 @@ export function proxyEnv(): Record<string, string> {
     env.no_proxy = noProxy
   }
   return env
-}
-
-/**
- * 主机本：落盘 `userData/hosts.json`，权限 0600。
- *
- * 里面是明文密码（用户明确选择），所以只做两件事：文件权限收紧、日志里永远不打印密码。
- * 列表很短，一律整份读写，不做增量。
- */
-function hostsPath(): string {
-  return join(userDataDir(), 'hosts.json')
-}
-
-export function loadHosts(): HostEntry[] {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(hostsPath(), 'utf8'))
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter((x): x is HostEntry => {
-      if (typeof x !== 'object' || x === null) return false
-      const o = x as Record<string, unknown>
-      return typeof o.id === 'string' && typeof o.host === 'string'
-    })
-  } catch {
-    return []
-  }
-}
-
-export function saveHosts(list: HostEntry[]): { ok: boolean; error?: string } {
-  const file = hostsPath()
-  try {
-    mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(file, JSON.stringify(list, null, 2), 'utf8')
-    try {
-      chmodSync(file, 0o600)
-    } catch {
-      // 文件系统不支持就算了，至少文件已经写下去了。
-    }
-    return { ok: true }
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) }
-  }
 }

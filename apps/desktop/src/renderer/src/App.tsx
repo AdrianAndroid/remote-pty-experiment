@@ -1206,6 +1206,7 @@ export default function App(): React.JSX.Element {
           sessionKey={agentSessionKey}
           leafId={activeSession.id}
           title={activeSession.title}
+          machine={activeSession.node}
           owned={activeSession.owned}
           readOnly={readOnly}
           toggleSignal={agentToggle}
