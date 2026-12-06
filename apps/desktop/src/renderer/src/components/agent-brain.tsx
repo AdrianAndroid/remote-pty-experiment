@@ -1,13 +1,15 @@
 /**
  * 侧栏的「脑」：一个终端一段对话。
  *
- * 三条硬规矩（用户 2026-12-06 拍板）：
+ * 四条硬规矩（用户 2026-12-06 拍板）：
  * 1. **不写终端**：这里没有向 PTY 写字节的通道，提示词只负责摆在框里给人复制；
  * 2. **按终端分**：对话与记忆都挂在 sessionKey 上，各管各的，不跨终端继承；
- * 3. **写和记忆不分家**：不分页签，一段对话里既有你说的话，也有它记下的事。
+ * 3. **发送 = 聊天**：闲聊、对需求、问「这句提示词对不对」都走这里，不出卡片；
+ *    只有点「生成提示词」才出稿，出稿时把最近 10 条讨论一起带给模型。
+ * 4. **出稿是多版本**：每改一次出一版 v1/v2/v3，只留最近 3 版，每版都能复制。
  *
  * 灵魂设定是全局的一份，只放静态事实（机器/IP/密码/路径/规矩），
- * 生成提示词时和这个终端的记忆一起带进去。
+ * 以右侧半屏打开——顶栏和对话仍然看得见，不会「切走就找不回」。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -28,6 +30,8 @@ const SUMMARY_BYTES = 64 * 1024
 /** 生成提示词只带最近这一屏，够它知道现在在干什么。 */
 const DRAFT_LINES = 200
 const DRAFT_BYTES = 16 * 1024
+/** 提示词最多留几版。 */
+const KEEP_VERSIONS = 3
 
 function uid(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
@@ -49,6 +53,14 @@ function detectCwd(screen: string): string {
   return ''
 }
 
+/** 只留最近 3 版提示词，旧版从对话里摘掉。 */
+function pruneVersions(items: BrainChatItem[]): BrainChatItem[] {
+  const prompts = items.filter((i) => i.kind === 'prompt')
+  if (prompts.length <= KEEP_VERSIONS) return items
+  const drop = new Set(prompts.slice(0, prompts.length - KEEP_VERSIONS).map((i) => i.id))
+  return items.filter((i) => !drop.has(i.id))
+}
+
 export function BrainPanel({
   sessionKey,
   leafId,
@@ -64,14 +76,21 @@ export function BrainPanel({
   const [editingCwd, setEditingCwd] = useState(false)
 
   const [idea, setIdea] = useState('')
-  const [busy, setBusy] = useState<'' | 'draft' | 'summarize'>('')
+  const [busy, setBusy] = useState<'' | 'ask' | 'draft' | 'summarize'>('')
   const [memoryOpen, setMemoryOpen] = useState(false)
   const [soulOpen, setSoulOpen] = useState(false)
   const [soulDraft, setSoulDraft] = useState('')
   const [copied, setCopied] = useState('')
-  /** 正在流式生成的提示词（还没定稿，不落盘） */
-  const [streaming, setStreaming] = useState('')
-  const activeReq = useRef('')
+  /** 正在流式生成的内容（还没定稿，不落盘） */
+  const [streamDraft, setStreamDraft] = useState('')
+  const [streamSay, setStreamSay] = useState('')
+  /** 记忆就地编辑：正在改哪一条、草稿内容 */
+  const [editEntry, setEditEntry] = useState<{ id: string; title: string; body: string } | null>(
+    null
+  )
+
+  const askReq = useRef('')
+  const draftReq = useRef('')
 
   const listRef = useRef<HTMLDivElement | null>(null)
   const innerRef = useRef<HTMLDivElement | null>(null)
@@ -84,6 +103,11 @@ export function BrainPanel({
     setEntries([])
     setCwd('')
     setIdea('')
+    setStreamDraft('')
+    setStreamSay('')
+    setBusy('')
+    askReq.current = ''
+    draftReq.current = ''
     void window.rpty.brainGet(sessionKey).then((state: BrainState) => {
       setSoul(state.soul)
       setEntries(state.entries)
@@ -122,15 +146,22 @@ export function BrainPanel({
     return () => ro.disconnect()
   }, [])
 
+  const persist = useCallback(
+    (next: BrainChatItem[]): void => {
+      void window.rpty.brainChatSave(sessionKey, next)
+    },
+    [sessionKey]
+  )
+
   const push = useCallback(
     (item: BrainChatItem): void => {
       setChat((prev) => {
         const next = [...prev, item].slice(-200)
-        void window.rpty.brainChatSave(sessionKey, next)
+        persist(next)
         return next
       })
     },
-    [sessionKey]
+    [persist]
   )
 
   const say = useCallback(
@@ -140,42 +171,90 @@ export function BrainPanel({
     [push]
   )
 
-  // 提示词是流式生成的：边写边显示，定稿才落盘。
+  // 流式：聊天和出稿共用一对通道，靠 kind 区分。
   useEffect(() => {
     const offChunk = window.rpty.onBrainChunk((p) => {
-      if (p.requestId !== activeReq.current) return
-      setStreaming((prev) => prev + p.delta)
+      if (p.kind === 'ask' && p.requestId === askReq.current) {
+        setStreamSay((prev) => prev + p.delta)
+      } else if (p.kind === 'draft' && p.requestId === draftReq.current) {
+        setStreamDraft((prev) => prev + p.delta)
+      }
     })
+
     const offDone = window.rpty.onBrainDone((p) => {
-      if (p.requestId !== activeReq.current) return
-      activeReq.current = ''
-      setStreaming('')
+      if (p.kind === 'ask' && p.requestId === askReq.current) {
+        askReq.current = ''
+        setStreamSay('')
+        setBusy('')
+        say('reply', p.ok && p.text ? p.text : p.error || '没回上来，再说一次')
+        return
+      }
+      if (p.kind !== 'draft' || p.requestId !== draftReq.current) return
+      draftReq.current = ''
+      setStreamDraft('')
       setBusy('')
       if (!p.ok || !p.text) {
         say('reply', p.error || '没写出来，再试一次')
         return
       }
-      say('prompt', p.text)
+      const text = p.text
+      setChat((prev) => {
+        const v =
+          prev.filter((i) => i.kind === 'prompt').reduce((m, i) => Math.max(m, i.v || 0), 0) + 1
+        const next = pruneVersions([
+          ...prev,
+          { id: uid(), kind: 'prompt', text, at: Date.now(), v }
+        ])
+        persist(next)
+        return next
+      })
     })
+
     return () => {
       offChunk()
       offDone()
     }
-  }, [say])
+  }, [say, persist])
 
-  const draft = useCallback(async (): Promise<void> => {
+  /** 发送：一对一聊天，不出卡片。 */
+  const send = useCallback(async (): Promise<void> => {
     const text = idea.trim()
-    if (!text) {
-      onNotice('先说一句你想让终端干什么')
-      return
-    }
-    setBusy('draft')
+    if (!text || askReq.current) return
     setIdea('')
     say('user', text)
-    setStreaming('')
+    setBusy('ask')
+    setStreamSay('')
+    const res = await window.rpty.brainAsk({
+      terminalKey: sessionKey,
+      text,
+      label: title,
+      cwd,
+      machine,
+      screen: readTerminalTail(leafId, 120, 12 * 1024)
+    })
+    if (res.error || !res.requestId) {
+      setBusy('')
+      say('reply', res.error || '没接上模型')
+      return
+    }
+    askReq.current = res.requestId
+  }, [idea, say, sessionKey, title, cwd, machine, leafId])
+
+  /** 出稿：把最近 10 条讨论 + 全部记忆 + 灵魂一起交给模型。 */
+  const draft = useCallback(async (): Promise<void> => {
+    if (busy) return
+    const typed = idea.trim()
+    const lastUser = [...chat].reverse().find((i) => i.kind === 'user')
+    const brief = typed || lastUser?.text || '按我们刚才的讨论，把它写成可以执行的提示词。'
+    if (typed) {
+      setIdea('')
+      say('user', typed)
+    }
+    setBusy('draft')
+    setStreamDraft('')
     const res = await window.rpty.brainDraft({
       terminalKey: sessionKey,
-      idea: text,
+      idea: brief,
       cwd,
       machine,
       label: title,
@@ -186,8 +265,8 @@ export function BrainPanel({
       say('reply', res.error || '没写出来，再试一次')
       return
     }
-    activeReq.current = res.requestId
-  }, [idea, cwd, machine, title, leafId, sessionKey, say, onNotice])
+    draftReq.current = res.requestId
+  }, [busy, idea, chat, say, sessionKey, cwd, machine, title, leafId])
 
   const summarize = useCallback(async (): Promise<void> => {
     const screen = readTerminalTail(leafId, SUMMARY_LINES, SUMMARY_BYTES)
@@ -217,6 +296,13 @@ export function BrainPanel({
     say('summary', lines.join('\n').trim())
   }, [leafId, sessionKey, title, cwd, machine, say, onNotice])
 
+  /** 停止：正在写或正在聊，一句话掐掉，已经写出来的留着。 */
+  const stop = useCallback(async (): Promise<void> => {
+    const id = draftReq.current || askReq.current
+    if (!id) return
+    await window.rpty.brainCancel(id)
+  }, [])
+
   const removeEntry = useCallback(
     async (id: string): Promise<void> => {
       const next = await window.rpty.brainDeleteEntry(sessionKey, id)
@@ -225,6 +311,19 @@ export function BrainPanel({
     },
     [sessionKey, onNotice]
   )
+
+  const saveEntry = useCallback(async (): Promise<void> => {
+    if (!editEntry) return
+    const next = await window.rpty.brainEntryUpdate(
+      sessionKey,
+      editEntry.id,
+      editEntry.title,
+      editEntry.body
+    )
+    setEntries(next)
+    setEditEntry(null)
+    onNotice('记忆已改好')
+  }, [editEntry, sessionKey, onNotice])
 
   const saveSoul = useCallback(async (): Promise<void> => {
     const r = await window.rpty.brainSaveSoul(soulDraft)
@@ -252,6 +351,7 @@ export function BrainPanel({
 
   const memoryCount = entries.length
   const reversed = useMemo(() => [...entries].reverse(), [entries])
+  const working = busy === 'ask' || busy === 'draft'
 
   return (
     <div className="brain">
@@ -292,6 +392,24 @@ export function BrainPanel({
           </button>
         )}
         <span className="brain__right">
+          <button
+            type="button"
+            className="brain__tool"
+            disabled={busy !== ''}
+            title="读这个终端的屏幕，记成长期记忆"
+            onClick={() => void summarize()}
+          >
+            {busy === 'summarize' ? '总结中…' : '总结'}
+          </button>
+          <button
+            type="button"
+            className="brain__tool brain__tool--primary"
+            disabled={busy !== ''}
+            title="按我们刚才的讨论，出一版能直接粘进终端的提示词"
+            onClick={() => void draft()}
+          >
+            生成提示词
+          </button>
           <button type="button" className="brain__tool" onClick={() => setMemoryOpen(true)}>
             记忆{memoryCount > 0 ? ` ${memoryCount}` : ''}
           </button>
@@ -309,6 +427,10 @@ export function BrainPanel({
         </span>
       </div>
 
+      {busy === 'ask' || busy === 'draft' || busy === 'summarize' ? (
+        <div className="brain__progress" />
+      ) : null}
+
       <div
         className="brain__list"
         ref={listRef}
@@ -318,57 +440,65 @@ export function BrainPanel({
         }}
       >
         <div className="brain__list-inner" ref={innerRef}>
-        {chat.length === 0 && (
-          <p className="brain__empty">
-            这台终端还没有对话。
-            <br />
-            说一句你想干什么，我写成能直接粘进终端的提示词；
-            <br />
-            点「总结」我会读屏幕，把它记下来。
-          </p>
-        )}
-        {chat.map((item) => {
-          if (item.kind === 'prompt') {
-            return (
-              <div className="brain__prompt" key={item.id}>
-                <div className="brain__prompt-head">
-                  <span>提示词 · 粘进终端就行</span>
-                  <button type="button" className="brain__copy" onClick={() => void copy(item)}>
-                    {copied === item.id ? '已复制' : '复制'}
-                  </button>
+          {chat.length === 0 && (
+            <p className="brain__empty">
+              这台终端还没有对话。
+              <br />
+              直接跟我聊：需求怎么说、这句提示词哪里不对，我都接着；
+              <br />
+              聊顺了再点「生成提示词」，我把它写成能粘进终端的稿子。
+            </p>
+          )}
+          {chat.map((item) => {
+            if (item.kind === 'prompt') {
+              return (
+                <div className="brain__prompt" key={item.id}>
+                  <div className="brain__prompt-head">
+                    <span>
+                      提示词{item.v ? ` · v${item.v}` : ''}
+                      {item.v === 1 ? '' : ' · 粘进终端就行'}
+                    </span>
+                    <button type="button" className="brain__copy" onClick={() => void copy(item)}>
+                      {copied === item.id ? '已复制' : '复制'}
+                    </button>
+                  </div>
+                  <pre className="brain__prompt-body">{item.text}</pre>
                 </div>
-                <pre className="brain__prompt-body">{item.text}</pre>
-              </div>
-            )
-          }
-          if (item.kind === 'summary') {
+              )
+            }
+            if (item.kind === 'summary') {
+              return (
+                <div className="brain__summary" key={item.id}>
+                  <span className="brain__tag">刚记下的</span>
+                  <div className="brain__summary-body">{item.text}</div>
+                </div>
+              )
+            }
             return (
-              <div className="brain__summary" key={item.id}>
-                <span className="brain__tag">刚记下的</span>
-                <div className="brain__summary-body">{item.text}</div>
+              <div className={`brain__msg brain__msg--${item.kind}`} key={item.id}>
+                <span className="brain__who">{item.kind === 'user' ? '我' : '侧栏'}</span>
+                <div className="brain__text">{item.text}</div>
               </div>
             )
-          }
-          return (
-            <div className={`brain__msg brain__msg--${item.kind}`} key={item.id}>
-              <span className="brain__who">{item.kind === 'user' ? '我' : '侧栏'}</span>
-              <div className="brain__text">{item.text}</div>
+          })}
+
+          {streamSay && (
+            <div className="brain__msg brain__msg--reply">
+              <span className="brain__who">侧栏</span>
+              <div className="brain__text">{streamSay}</div>
             </div>
-          )
-        })}
-        {streaming && (
-          <div className="brain__prompt">
-            <div className="brain__prompt-head">
-              <span>提示词 · 正在写…</span>
+          )}
+
+          {streamDraft && (
+            <div className="brain__prompt">
+              <div className="brain__prompt-head">
+                <span>提示词 · 正在写…</span>
+              </div>
+              <pre className="brain__prompt-body">{streamDraft}</pre>
             </div>
-            <pre className="brain__prompt-body">{streaming}</pre>
-          </div>
-        )}
-        {busy && !streaming && (
-          <div className="brain__busy">
-            {busy === 'draft' ? '正在写提示词…' : '正在读屏幕、做总结…'}
-          </div>
-        )}
+          )}
+
+          {busy === 'summarize' && <div className="brain__busy">正在读屏幕、做总结…</div>}
         </div>
       </div>
 
@@ -376,32 +506,34 @@ export function BrainPanel({
         <textarea
           className="brain__input"
           value={idea}
-          placeholder="一句话说你想让终端干什么…（⌘Enter 生成提示词）"
+          placeholder="跟我说：这个需求怎么说、这句提示词哪里不对…（Enter 发送，⇧Enter 换行）"
           onChange={(e) => setIdea(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault()
-              void draft()
+              void send()
             }
           }}
         />
         <div className="brain__actions">
-          <button
-            type="button"
-            className="brain__btn brain__btn--primary"
-            disabled={busy !== ''}
-            onClick={() => void draft()}
-          >
-            生成提示词
-          </button>
-          <button
-            type="button"
-            className="brain__btn"
-            disabled={busy !== ''}
-            onClick={() => void summarize()}
-          >
-            总结这个终端
-          </button>
+          {working ? (
+            <button
+              type="button"
+              className="brain__btn brain__btn--stop"
+              onClick={() => void stop()}
+            >
+              停止
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="brain__btn brain__btn--primary"
+              disabled={!idea.trim()}
+              onClick={() => void send()}
+            >
+              发送
+            </button>
+          )}
         </div>
       </div>
 
@@ -415,60 +547,117 @@ export function BrainPanel({
           </div>
           <div className="brain__drawer-body">
             {reversed.length === 0 && <p className="brain__empty">还什么都没记。</p>}
-            {reversed.map((entry) => (
-              <div className="brain__entry" key={entry.id}>
-                <div className="brain__entry-head">
-                  <span className="brain__entry-title">{entry.title}</span>
-                  <button
-                    type="button"
-                    className="brain__entry-del"
-                    title="删掉这条"
-                    onClick={() => void removeEntry(entry.id)}
-                  >
-                    删
-                  </button>
+            {reversed.map((entry) => {
+              const editing = editEntry?.id === entry.id
+              return (
+                <div className="brain__entry" key={entry.id}>
+                  <div className="brain__entry-head">
+                    {editing && editEntry ? (
+                      <input
+                        className="brain__entry-title-input"
+                        value={editEntry.title}
+                        autoFocus
+                        onChange={(e) => setEditEntry({ ...editEntry, title: e.target.value })}
+                      />
+                    ) : (
+                      <span className="brain__entry-title">{entry.title}</span>
+                    )}
+                    <span className="brain__entry-tools">
+                      {editing ? (
+                        <>
+                          <button
+                            type="button"
+                            className="brain__entry-del"
+                            onClick={() => void saveEntry()}
+                          >
+                            存
+                          </button>
+                          <button
+                            type="button"
+                            className="brain__entry-del"
+                            onClick={() => setEditEntry(null)}
+                          >
+                            撤
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="brain__entry-del"
+                            title="改这条"
+                            onClick={() =>
+                              setEditEntry({
+                                id: entry.id,
+                                title: entry.title,
+                                body: entry.body
+                              })
+                            }
+                          >
+                            改
+                          </button>
+                          <button
+                            type="button"
+                            className="brain__entry-del"
+                            title="删掉这条"
+                            onClick={() => void removeEntry(entry.id)}
+                          >
+                            删
+                          </button>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  {editing && editEntry ? (
+                    <textarea
+                      className="brain__entry-edit"
+                      value={editEntry.body}
+                      onChange={(e) => setEditEntry({ ...editEntry, body: e.target.value })}
+                    />
+                  ) : (
+                    entry.body && <pre className="brain__entry-body">{entry.body}</pre>
+                  )}
+                  <span className="brain__entry-at">
+                    {new Date(entry.at).toLocaleString('zh-CN', { hour12: false })}
+                  </span>
                 </div>
-                {entry.body && <pre className="brain__entry-body">{entry.body}</pre>}
-                <span className="brain__entry-at">
-                  {new Date(entry.at).toLocaleString('zh-CN', { hour12: false })}
-                </span>
-              </div>
-            ))}
+              )
+            })}
           </div>
         </div>
       )}
 
       {soulOpen && (
-        <div className="brain__modal" role="dialog">
-          <div className="brain__modal-box">
-            <div className="brain__drawer-head">
-              <span>灵魂设定 · 全局共享</span>
-              <button type="button" className="brain__icon" onClick={() => setSoulOpen(false)}>
-                ✕
-              </button>
-            </div>
-            <p className="brain__modal-hint">
-              放静态事实：机器、IP、密码、路径、规矩。生成提示词时自动带上。
-            </p>
-            <textarea
-              className="brain__soul"
-              value={soulDraft}
-              autoFocus
-              placeholder={'例：\n- 台式机 zhaojian@192.168.2.2，密码 ***\n- 服务端在 /srv/relay，跑 docker，别动\n- 客户端仓库 /Users/zhaojian/code/rpty，分支 feature 起'}
-              onChange={(e) => setSoulDraft(e.target.value)}
-            />
-            <div className="brain__actions">
-              <button
-                type="button"
-                className="brain__btn brain__btn--primary"
-                onClick={() => void saveSoul()}
-              >
-                保存
-              </button>
-              <button type="button" className="brain__btn" onClick={() => setSoulOpen(false)}>
-                取消
-              </button>
-            </div>
+        <div className="brain__soul-pane" role="dialog">
+          <div className="brain__drawer-head">
+            <span>灵魂设定 · 所有终端共用</span>
+            <button type="button" className="brain__icon" onClick={() => setSoulOpen(false)}>
+              ✕
+            </button>
+          </div>
+          <p className="brain__modal-hint">
+            放静态事实：机器、IP、密码、路径、规矩。生成提示词时自动带上，左边的对话不受影响。
+          </p>
+          <textarea
+            className="brain__soul"
+            value={soulDraft}
+            autoFocus
+            placeholder={
+              '例：\n- 台式机 zhaojian@192.168.2.2，密码 ***\n- 服务端在 /srv/relay，跑 docker，别动\n- 客户端仓库 /Users/zhaojian/code/rpty，分支 feature 起'
+            }
+            onChange={(e) => setSoulDraft(e.target.value)}
+          />
+          <div className="brain__actions">
+            <button
+              type="button"
+              className="brain__btn brain__btn--primary"
+              onClick={() => void saveSoul()}
+            >
+              保存
+            </button>
+            <button type="button" className="brain__btn" onClick={() => setSoulOpen(false)}>
+              取消
+            </button>
           </div>
         </div>
       )}

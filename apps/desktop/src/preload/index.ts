@@ -17,6 +17,7 @@ import type {
   AgentWriteRequest,
   AppSettings,
   BrainDraftRequest,
+  BrainAskRequest,
   BrainChatItem,
   BrainChunkPayload,
   BrainDonePayload,
@@ -107,6 +108,17 @@ const bridge: RptyBridge = {
     ipcRenderer.invoke(IpcChannel.BrainSummarize, req),
   brainDraft: (req: BrainDraftRequest): Promise<{ requestId: string; error?: string }> =>
     ipcRenderer.invoke(IpcChannel.BrainDraft, req),
+  brainAsk: (req: BrainAskRequest): Promise<{ requestId: string; error?: string }> =>
+    ipcRenderer.invoke(IpcChannel.BrainAsk, req),
+  brainCancel: (requestId: string): Promise<void> =>
+    ipcRenderer.invoke(IpcChannel.BrainCancel, requestId),
+  brainEntryUpdate: (
+    terminalKey: string,
+    id: string,
+    title: string,
+    body: string
+  ): Promise<BrainEntry[]> =>
+    ipcRenderer.invoke(IpcChannel.BrainEntryUpdate, terminalKey, id, title, body),
   onBrainChunk: subscribe<BrainChunkPayload>(IpcChannel.BrainChunk),
   onBrainDone: subscribe<BrainDonePayload>(IpcChannel.BrainDone),
   brainChatSave: (terminalKey: string, chat: BrainChatItem[]): Promise<BrainChatItem[]> =>

@@ -121,6 +121,12 @@ export const IpcChannel = {
   BrainSummarize: 'brain:summarize',
   /** 写提示词要一两分钟：改成流式，边写边显示，不然界面只能干等 */
   BrainDraft: 'brain:draft',
+  /** 讨论：发一句话，流式回话（不出卡片） */
+  BrainAsk: 'brain:ask',
+  /** 中途停掉 ask 或 draft */
+  BrainCancel: 'brain:cancel',
+  /** 记忆条目就地改 */
+  BrainEntryUpdate: 'brain:entry-update',
   BrainChunk: 'brain:chunk',
   BrainDone: 'brain:done',
   /** 对话整份存回（一屏几十条，不做增量） */
@@ -390,6 +396,8 @@ export interface BrainChatItem {
   kind: 'user' | 'reply' | 'prompt' | 'summary'
   text: string
   at: number
+  /** kind=prompt 时是第几版（v1、v2…） */
+  v?: number
 }
 
 export interface BrainState {
@@ -446,15 +454,29 @@ export interface BrainDraftResult {
 
 export interface BrainChunkPayload {
   requestId: string
+  /** ask = 讨论回话，draft = 提示词，两条流走同一对通道 */
+  kind: 'ask' | 'draft'
   delta: string
 }
 
 export interface BrainDonePayload {
   requestId: string
+  kind: 'ask' | 'draft'
   ok: boolean
   error?: string
   /** 全文（渲染层以它为准落盘，避免增量拼接丢字） */
   text?: string
+}
+
+/** 讨论请求：发一句话，主进程带上灵魂/记忆/最近几轮讨论和一屏终端后再问模型。 */
+export interface BrainAskRequest {
+  terminalKey: string
+  text: string
+  label: string
+  cwd: string
+  machine: string
+  /** 终端最近一屏（渲染层读） */
+  screen?: string
 }
 
 // ---------------------------------------------------------------- 任务式执行
@@ -721,6 +743,14 @@ export interface RptyBridge {
   onBrainChunk(handler: (payload: BrainChunkPayload) => void): () => void
   onBrainDone(handler: (payload: BrainDonePayload) => void): () => void
   brainChatSave(terminalKey: string, chat: BrainChatItem[]): Promise<BrainChatItem[]>
+  brainAsk(req: BrainAskRequest): Promise<{ requestId: string; error?: string }>
+  brainCancel(requestId: string): Promise<void>
+  brainEntryUpdate(
+    terminalKey: string,
+    id: string,
+    title: string,
+    body: string
+  ): Promise<BrainEntry[]>
 
   /** 任务式执行：工具闭环（读终端 → 写终端 → 等结果） */
   agentTaskStart(options: AgentTaskOptions): Promise<{ taskId: string; error?: string }>

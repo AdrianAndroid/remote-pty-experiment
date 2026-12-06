@@ -311,7 +311,8 @@ export async function streamOnce(
   messages: AgentMessage[],
   maxTokens: number,
   onDelta: (delta: string) => void,
-  timeoutMs = 240000
+  timeoutMs = 240000,
+  external?: AbortSignal
 ): Promise<{ text: string; error?: string }> {
   const cfg = loadSettings().agent
   const local = cfg.apiKey ? null : loadLocalServices().newApi
@@ -320,12 +321,19 @@ export async function streamOnce(
   const model = cfg.model || local?.model || ''
   if (!baseUrl || !key || !model) return { text: '', error: '先在设置里填 baseUrl、apiKey 和 model' }
 
+  // 超时与「用户点停止」共用一个信号：谁先来都算中断。
+  const ac = new AbortController()
+  let full = ''
+  const timer = setTimeout(() => ac.abort(), timeoutMs)
+  const onStop = (): void => ac.abort()
+  external?.addEventListener('abort', onStop)
+
   try {
     const res = await fetch(baseUrl, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ model, stream: true, max_tokens: maxTokens, messages }),
-      signal: AbortSignal.timeout(timeoutMs)
+      signal: ac.signal
     })
     if (!res.ok) {
       const text = (await res.text().catch(() => '')).slice(0, 200)
@@ -336,7 +344,6 @@ export async function streamOnce(
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
-    let full = ''
     let finished = false
 
     const applyLine = (raw: string): boolean => {
@@ -372,12 +379,18 @@ export async function streamOnce(
     }
     if (!finished && buffer.trim()) applyLine(buffer)
 
-    if (!full.trim()) return { text: '', error: '模型返回了空内容，再试一次' }
+    // 已经写了一部分又被停掉：把写出来的东西交出去，别让人白等。
+    if (!full.trim()) {
+      return { text: '', error: ac.signal.aborted ? '已停止' : '模型返回了空内容，再试一次' }
+    }
     return { text: full }
   } catch (e) {
+    if (full.trim()) return { text: full }
     const msg = e instanceof Error ? e.message : String(e)
-    const timeout = /abort|timeout/i.test(msg)
-    return { text: '', error: timeout ? '模型太久没返回完，先断开' : msg }
+    return { text: '', error: ac.signal.aborted ? '已停止' : msg }
+  } finally {
+    clearTimeout(timer)
+    external?.removeEventListener('abort', onStop)
   }
 }
 

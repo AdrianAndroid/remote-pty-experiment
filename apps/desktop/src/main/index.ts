@@ -15,6 +15,7 @@ import type {
   AgentInfo,
   AgentMessage,
   AgentTaskOptions,
+  BrainAskRequest,
   BrainChatItem,
   BrainDraftRequest,
   BrainSummarizeRequest,
@@ -32,9 +33,12 @@ import {
 import { startTask, stopAllTasks, stopTask } from './agent-task'
 import { stopAgentHost, syncAgentHost } from './agent-host'
 import {
+  brainAsk,
+  brainCancel,
   brainDeleteEntry,
   brainDraft,
   brainGet,
+  brainEntryUpdate,
   brainSaveChat,
   brainSaveSoul,
   brainSummarize
@@ -534,6 +538,19 @@ function registerIpc(): void {
   ipcMain.handle(IpcChannel.BrainEntryDelete, (_event, terminalKey: string, id: string) =>
     brainDeleteEntry(String(terminalKey || ''), String(id || ''))
   )
+  ipcMain.handle(
+    IpcChannel.BrainEntryUpdate,
+    (_event, terminalKey: string, id: string, title: string, body: string) =>
+      brainEntryUpdate(String(terminalKey || ''), String(id || ''), title, body)
+  )
+  ipcMain.handle(IpcChannel.BrainAsk, (_event, req: BrainAskRequest) =>
+    brainAsk(req, (channel, payload) => {
+      send(channel === 'chunk' ? IpcChannel.BrainChunk : IpcChannel.BrainDone, payload)
+    })
+  )
+  ipcMain.handle(IpcChannel.BrainCancel, (_event, requestId: string) => {
+    brainCancel(String(requestId || ''))
+  })
   ipcMain.handle(IpcChannel.BrainSummarize, (_event, req: BrainSummarizeRequest) =>
     brainSummarize(req)
   )
