@@ -6,9 +6,10 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { BrowserWindow, Menu, app, ipcMain, shell } from 'electron'
+import { userDataDir } from './settings'
 import type {
   AgentChatOptions,
   AgentHistoryAction,
@@ -60,6 +61,23 @@ import {
   saveReadOnly
 } from './store'
 import { loadSettings, saveSettings } from './settings'
+
+/**
+ * 兜底：主进程里任何没人接的异常，写进日志而不是弹「A JavaScript error occurred
+ * in the main process」把人怼一脸。日志在 userData/main-crash.log，出事再翻。
+ */
+function logCrash(where: string, e: unknown): void {
+  try {
+    const msg = e instanceof Error ? `${e.message}\n${e.stack || ''}` : String(e)
+    appendFileSync(join(userDataDir(), 'main-crash.log'), `[${new Date().toISOString()}] ${where}: ${msg}\n\n`)
+  } catch {
+    // 日志都写不了就算了。
+  }
+  console.error(where, e)
+}
+
+process.on('uncaughtException', (e) => logCrash('uncaughtException', e))
+process.on('unhandledRejection', (e) => logCrash('unhandledRejection', e))
 
 let win: BrowserWindow | null = null
 

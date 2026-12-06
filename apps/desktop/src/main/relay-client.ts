@@ -1817,8 +1817,14 @@ export class RelayClient {
     session.dataWs = null
     if (ws) {
       try {
+        // 还在 CONNECTING 就 close()：ws 会在下一帧抛
+        // 「WebSocket was closed before the connection was established」，
+        // 而我们已经 removeAllListeners，没人接就变成未捕获异常、弹崩溃框。
+        // 这种情况直接 terminate()，硬断，不报错。
+        const connecting = ws.readyState === WebSocket.CONNECTING
         ws.removeAllListeners()
-        ws.close()
+        if (connecting) ws.terminate()
+        else ws.close()
       } catch {
         // ignore
       }

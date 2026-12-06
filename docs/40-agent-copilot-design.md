@@ -615,3 +615,11 @@ Mac mini（看屏、打字、侧栏 Agent）
 - 顶栏只留终端名、目录、**灵魂**；「总结 / 生成提示词 / 记忆」三颗挪到聊天输入框正上方，紧贴输入框，手指不用在屏幕两头跑。
 - 灵魂从「全局一份」改成**每个终端一份**（`brain.json` 里 `terminals[key].soul`）。旧文件里的全局 `soul` 字段保留只为兼容，不再读写；新终端打开是空的，各写各的，不串。
 - 生成提示词与聊天时带的是**这个终端的**灵魂，提示词里标注为「这个终端的灵魂设定」。
+
+## 23. 主进程别弹崩溃框：ws 连接中关闭 + 全局兜底
+
+真机遇到一次 Electron 崩溃框：`Uncaught Exception: WebSocket was closed before the connection was established`，栈在 `ws/lib/websocket.js:327` ← `RelayClient.closeData`。
+
+- 原因：数据通道还在 `CONNECTING` 就 `close()`，而 `closeData` 先 `removeAllListeners()`，没人接 `error` 事件 → 变成主进程未捕获异常。退出终端、断线重连、快速重启客户端都容易撞上。
+- 修法一：`closeData` 里区分状态，`CONNECTING` 用 `terminate()` 硬断，已连上的才 `close()`。
+- 修法二：主进程注册 `uncaughtException` / `unhandledRejection`，写进 `userData/main-crash.log` 后继续跑，不再弹框打断人。
