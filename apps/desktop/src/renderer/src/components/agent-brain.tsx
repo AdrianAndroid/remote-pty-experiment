@@ -166,13 +166,17 @@ export function BrainPanel({
       }
       setVoiceState('transcribing')
       setVoiceError('')
-      const res = await window.rpty.voiceTranscribe({ wav, model: voiceCfg.current.model })
+      // 每次都重读设置：刚在设置面板里改的词典/模型，这一句就该生效
+      const fresh = await window.rpty.getSettings().catch(() => null)
+      const model = fresh?.voice?.model || voiceCfg.current.model
+      const dictionary = fresh?.voice?.dictionary || voiceCfg.current.dictionary
+      const res = await window.rpty.voiceTranscribe({ wav, model })
       setVoiceState('idle')
       if (res.error || !res.text) {
         setVoiceError(res.error || '没听清，再说一次')
         return
       }
-      insertText(applyDictionary(res.text, voiceCfg.current.dictionary))
+      insertText(applyDictionary(res.text, dictionary))
     },
     [insertText]
   )
