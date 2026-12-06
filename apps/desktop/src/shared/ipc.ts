@@ -401,7 +401,7 @@ export interface BrainChatItem {
 }
 
 export interface BrainState {
-  /** 全局灵魂设定：机器、IP、密码、路径、规矩。所有终端共用一份。 */
+  /** 这个终端的灵魂设定：机器、IP、密码、路径、规矩。各终端各一份。 */
   soul: string
   label: string
   cwd: string
@@ -736,7 +736,7 @@ export interface RptyBridge {
 
   /** 侧栏「脑」：状态 / 灵魂 / 删记忆 / 总结 / 写提示词 */
   brainGet(terminalKey: string): Promise<BrainState>
-  brainSaveSoul(soul: string): Promise<{ ok: boolean; error?: string }>
+  brainSaveSoul(terminalKey: string, soul: string): Promise<{ ok: boolean; error?: string }>
   brainDeleteEntry(terminalKey: string, id: string): Promise<BrainEntry[]>
   brainSummarize(req: BrainSummarizeRequest): Promise<BrainSummarizeResult>
   brainDraft(req: BrainDraftRequest): Promise<{ requestId: string; error?: string }>

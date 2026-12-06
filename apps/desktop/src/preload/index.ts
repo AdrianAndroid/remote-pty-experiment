@@ -100,8 +100,8 @@ const bridge: RptyBridge = {
   getSettings: (): Promise<AppSettings> => ipcRenderer.invoke(IpcChannel.SettingsGet),
   brainGet: (terminalKey: string): Promise<BrainState> =>
     ipcRenderer.invoke(IpcChannel.BrainGet, terminalKey),
-  brainSaveSoul: (soul: string): Promise<{ ok: boolean; error?: string }> =>
-    ipcRenderer.invoke(IpcChannel.BrainSoul, soul),
+  brainSaveSoul: (terminalKey: string, soul: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke(IpcChannel.BrainSoul, terminalKey, soul),
   brainDeleteEntry: (terminalKey: string, id: string): Promise<BrainEntry[]> =>
     ipcRenderer.invoke(IpcChannel.BrainEntryDelete, terminalKey, id),
   brainSummarize: (req: BrainSummarizeRequest): Promise<BrainSummarizeResult> =>

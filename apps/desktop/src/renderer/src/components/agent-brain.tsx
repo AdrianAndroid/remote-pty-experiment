@@ -326,7 +326,7 @@ export function BrainPanel({
   }, [editEntry, sessionKey, onNotice])
 
   const saveSoul = useCallback(async (): Promise<void> => {
-    const r = await window.rpty.brainSaveSoul(soulDraft)
+    const r = await window.rpty.brainSaveSoul(sessionKey, soulDraft)
     if (!r.ok) {
       onNotice(r.error || '保存失败')
       return
@@ -334,7 +334,7 @@ export function BrainPanel({
     setSoul(soulDraft)
     setSoulOpen(false)
     onNotice('灵魂设定已保存')
-  }, [soulDraft, onNotice])
+  }, [soulDraft, sessionKey, onNotice])
 
   const copy = useCallback(
     async (item: BrainChatItem): Promise<void> => {
@@ -394,29 +394,8 @@ export function BrainPanel({
         <span className="brain__right">
           <button
             type="button"
-            className="brain__tool"
-            disabled={busy !== ''}
-            title="读这个终端的屏幕，记成长期记忆"
-            onClick={() => void summarize()}
-          >
-            {busy === 'summarize' ? '总结中…' : '总结'}
-          </button>
-          <button
-            type="button"
-            className="brain__tool brain__tool--primary"
-            disabled={busy !== ''}
-            title="按我们刚才的讨论，出一版能直接粘进终端的提示词"
-            onClick={() => void draft()}
-          >
-            生成提示词
-          </button>
-          <button type="button" className="brain__tool" onClick={() => setMemoryOpen(true)}>
-            记忆{memoryCount > 0 ? ` ${memoryCount}` : ''}
-          </button>
-          <button
-            type="button"
             className="brain__tool brain__tool--soul"
-            title="全局：机器 / IP / 路径 / 规矩，所有终端共用"
+            title="这个终端的灵魂：机器 / IP / 路径 / 规矩，各终端各一份"
             onClick={() => {
               setSoulDraft(soul)
               setSoulOpen(true)
@@ -503,6 +482,29 @@ export function BrainPanel({
       </div>
 
       <div className="brain__composer">
+        <div className="brain__composer-tools">
+          <button
+            type="button"
+            className="brain__tool"
+            disabled={busy !== ''}
+            title="读这个终端的屏幕，记成长期记忆"
+            onClick={() => void summarize()}
+          >
+            {busy === 'summarize' ? '总结中…' : '总结'}
+          </button>
+          <button
+            type="button"
+            className="brain__tool brain__tool--primary"
+            disabled={busy !== ''}
+            title="按我们刚才的讨论，出一版能直接粘进终端的提示词"
+            onClick={() => void draft()}
+          >
+            生成提示词
+          </button>
+          <button type="button" className="brain__tool" onClick={() => setMemoryOpen(true)}>
+            记忆{memoryCount > 0 ? ` ${memoryCount}` : ''}
+          </button>
+        </div>
         <textarea
           className="brain__input"
           value={idea}
@@ -630,13 +632,13 @@ export function BrainPanel({
       {soulOpen && (
         <div className="brain__soul-pane" role="dialog">
           <div className="brain__drawer-head">
-            <span>灵魂设定 · 所有终端共用</span>
+            <span>灵魂设定 · 这个终端专属</span>
             <button type="button" className="brain__icon" onClick={() => setSoulOpen(false)}>
               ✕
             </button>
           </div>
           <p className="brain__modal-hint">
-            放静态事实：机器、IP、密码、路径、规矩。生成提示词时自动带上，左边的对话不受影响。
+            放只跟这台终端有关的事实：机器、IP、密码、路径、规矩。生成提示词、聊天时自动带上。
           </p>
           <textarea
             className="brain__soul"

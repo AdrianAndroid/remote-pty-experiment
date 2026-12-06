@@ -534,7 +534,9 @@ function registerIpc(): void {
   ipcMain.handle(IpcChannel.BrainGet, (_event, terminalKey: string) =>
     brainGet(String(terminalKey || ''))
   )
-  ipcMain.handle(IpcChannel.BrainSoul, (_event, soul: string) => brainSaveSoul(String(soul ?? '')))
+  ipcMain.handle(IpcChannel.BrainSoul, (_event, terminalKey: string, soul: string) =>
+    brainSaveSoul(String(terminalKey || ''), String(soul ?? ''))
+  )
   ipcMain.handle(IpcChannel.BrainEntryDelete, (_event, terminalKey: string, id: string) =>
     brainDeleteEntry(String(terminalKey || ''), String(id || ''))
   )

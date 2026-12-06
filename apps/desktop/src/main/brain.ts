@@ -38,12 +38,14 @@ interface TerminalMemory {
   entries: BrainEntry[]
   /** 这个终端的对话（一对一绑定，不跨终端继承） */
   chat: BrainChatItem[]
+  /** 这个终端的灵魂设定：机器、IP、密码、路径、规矩。各终端各一份。 */
+  soul?: string
   updatedAt: number
 }
 
 interface BrainFile {
   version: 1
-  /** 全局灵魂设定：机器、IP、密码、路径、规矩。 */
+  /** 旧版全局灵魂；只为兼容老文件保留，读写都走各终端的 soul。 */
   soul: string
   terminals: Record<string, TerminalMemory>
 }
@@ -110,7 +112,7 @@ export function brainGet(terminalKey: string): BrainState {
   const file = read()
   const t = file.terminals[terminalKey]
   return {
-    soul: file.soul,
+    soul: t?.soul ?? '',
     label: t?.label ?? '',
     cwd: t?.cwd ?? '',
     machine: t?.machine ?? '',
@@ -120,9 +122,14 @@ export function brainGet(terminalKey: string): BrainState {
   }
 }
 
-export function brainSaveSoul(soul: string): { ok: boolean; error?: string } {
+export function brainSaveSoul(
+  terminalKey: string,
+  soul: string
+): { ok: boolean; error?: string } {
   const file = read()
-  file.soul = typeof soul === 'string' ? soul.slice(0, 20000) : ''
+  const t = terminalOf(file, terminalKey)
+  t.soul = typeof soul === 'string' ? soul.slice(0, 20000) : ''
+  t.updatedAt = Date.now()
   write(file)
   return { ok: true }
 }
@@ -231,7 +238,7 @@ export async function brainAsk(
 
   const parts: string[] = []
   parts.push(`【终端】${req.label || '终端'} / ${req.machine || '未知主机'} / ${req.cwd || '未知目录'}`)
-  if (file.soul.trim()) parts.push(`【灵魂设定】\n${file.soul.trim().slice(0, 6000)}`)
+  if ((t.soul || '').trim()) parts.push(`【这个终端的灵魂设定】\n${(t.soul || '').trim().slice(0, 6000)}`)
   parts.push(`【这个终端的记忆】\n${allMemories(t.entries)}`)
   const talk = recentTalk(t.chat)
   if (talk) parts.push(`【刚才聊到】\n${talk}`)
@@ -324,7 +331,7 @@ export async function brainDraft(
 
   const parts: string[] = []
   parts.push(`【终端】${req.label || '终端'} / ${req.machine || '未知主机'} / ${req.cwd || '未知目录'}`)
-  if (file.soul.trim()) parts.push(`【灵魂设定】\n${file.soul.trim().slice(0, 6000)}`)
+  if ((t.soul || '').trim()) parts.push(`【这个终端的灵魂设定】\n${(t.soul || '').trim().slice(0, 6000)}`)
   parts.push(`【这个终端的记忆（全部）】\n${allMemories(t.entries)}`)
   const talk = recentTalk(t.chat)
   if (talk) parts.push(`【我们刚才的讨论（从这里提炼出真正要干的事）】\n${talk}`)

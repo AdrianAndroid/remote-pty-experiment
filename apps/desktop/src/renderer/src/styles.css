@@ -2740,3 +2740,11 @@ code {
   flex: 0 0 auto;
   white-space: nowrap;
 }
+
+/* 职能键移到输入框上方：一行三颗，靠右，紧贴输入框。 */
+.brain__composer-tools {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
