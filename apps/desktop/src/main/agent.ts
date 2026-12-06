@@ -257,9 +257,10 @@ function systemPrompt(): string {
 export async function completeOnce(
   messages: AgentMessage[],
   maxTokens = 400,
-  timeoutMs = 20000
+  timeoutMs = 20000,
+  trace?: TraceHint
 ): Promise<string> {
-  const r = await completeOnceEx(messages, maxTokens, timeoutMs)
+  const r = await completeOnceEx(messages, maxTokens, timeoutMs, trace)
   return r.text
 }
 
@@ -272,8 +273,10 @@ export async function completeOnce(
 export async function completeOnceEx(
   messages: AgentMessage[],
   maxTokens = 400,
-  timeoutMs = 60000
+  timeoutMs = 60000,
+  trace?: TraceHint
 ): Promise<{ text: string; error?: string }> {
+  const started = Date.now()
   const cfg = loadSettings().agent
   const local = cfg.apiKey ? null : loadLocalServices().newApi
   const baseUrl = normalizeBaseUrl(cfg.baseUrl || local?.baseUrl || '')
@@ -289,15 +292,28 @@ export async function completeOnceEx(
     })
     if (!res.ok) {
       const text = (await res.text().catch(() => '')).slice(0, 200)
-      return { text: '', error: errorMessage(res.status, text) }
+      const error = errorMessage(res.status, text)
+      reportCall(trace, started, { model, status: 'error', error, chars: 0, usage: null })
+      return { text: '', error }
     }
-    const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> }
+    const json = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>
+      usage?: unknown
+    }
     const text = json.choices?.[0]?.message?.content?.trim() ?? ''
+    reportCall(trace, started, {
+      model,
+      status: text ? 'ok' : 'empty',
+      chars: text.length,
+      usage: json.usage ?? null
+    })
     return text ? { text } : { text: '', error: '模型返回了空内容，再试一次' }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     const timeout = /abort|timeout/i.test(msg)
-    return { text: '', error: timeout ? `模型 ${Math.round(timeoutMs / 1000)} 秒没返回完` : msg }
+    const error = timeout ? `模型 ${Math.round(timeoutMs / 1000)} 秒没返回完` : msg
+    reportCall(trace, started, { model, status: 'error', error, chars: 0, usage: null })
+    return { text: '', error }
   }
 }
 
@@ -312,8 +328,10 @@ export async function streamOnce(
   maxTokens: number,
   onDelta: (delta: string) => void,
   timeoutMs = 240000,
-  external?: AbortSignal
+  external?: AbortSignal,
+  trace?: TraceHint
 ): Promise<{ text: string; error?: string }> {
+  const started = Date.now()
   const cfg = loadSettings().agent
   const local = cfg.apiKey ? null : loadLocalServices().newApi
   const baseUrl = normalizeBaseUrl(cfg.baseUrl || local?.baseUrl || '')
@@ -324,6 +342,7 @@ export async function streamOnce(
   // 超时与「用户点停止」共用一个信号：谁先来都算中断。
   const ac = new AbortController()
   let full = ''
+  let usage: unknown = null
   const timer = setTimeout(() => ac.abort(), timeoutMs)
   const onStop = (): void => ac.abort()
   external?.addEventListener('abort', onStop)
@@ -337,9 +356,14 @@ export async function streamOnce(
     })
     if (!res.ok) {
       const text = (await res.text().catch(() => '')).slice(0, 200)
-      return { text: '', error: errorMessage(res.status, text) }
+      const error = errorMessage(res.status, text)
+      reportCall(trace, started, { model, status: 'error', error, chars: 0, usage: null })
+      return { text: '', error }
     }
-    if (!res.body) return { text: '', error: '模型服务没有返回数据流' }
+    if (!res.body) {
+      reportCall(trace, started, { model, status: 'error', error: '无数据流', chars: 0, usage: null })
+      return { text: '', error: '模型服务没有返回数据流' }
+    }
 
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
@@ -352,8 +376,12 @@ export async function streamOnce(
       const data = line.slice(5).trim()
       if (data === '[DONE]') return false
       try {
-        const json = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string } }> }
+        const json = JSON.parse(data) as {
+          choices?: Array<{ delta?: { content?: string } }>
+          usage?: unknown
+        }
         const delta = json.choices?.[0]?.delta?.content
+        if (json.usage) usage = json.usage
         if (delta) {
           full += delta
           onDelta(delta)
@@ -381,13 +409,21 @@ export async function streamOnce(
 
     // 已经写了一部分又被停掉：把写出来的东西交出去，别让人白等。
     if (!full.trim()) {
-      return { text: '', error: ac.signal.aborted ? '已停止' : '模型返回了空内容，再试一次' }
+      const error = ac.signal.aborted ? '已停止' : '模型返回了空内容，再试一次'
+      reportCall(trace, started, { model, status: 'error', error, chars: 0, usage })
+      return { text: '', error }
     }
+    reportCall(trace, started, { model, status: 'ok', chars: full.length, usage })
     return { text: full }
   } catch (e) {
-    if (full.trim()) return { text: full }
+    if (full.trim()) {
+      reportCall(trace, started, { model, status: 'partial', chars: full.length, usage })
+      return { text: full }
+    }
     const msg = e instanceof Error ? e.message : String(e)
-    return { text: '', error: ac.signal.aborted ? '已停止' : msg }
+    const error = ac.signal.aborted ? '已停止' : msg
+    reportCall(trace, started, { model, status: 'error', error, chars: 0, usage })
+    return { text: '', error }
   } finally {
     clearTimeout(timer)
     external?.removeEventListener('abort', onStop)
@@ -509,6 +545,35 @@ async function remember(key: string, prompt: string, answer: string): Promise<vo
 }
 
 // ---------------------------------------------------------------- Langfuse
+
+/**
+ * 一次模型调用要上报成哪条 trace。
+ *
+ * 侧栏「脑」的三条链路（讨论 / 出稿 / 总结）以前只有 startChat 才上报，
+ * 换成 brain.ts 之后一直没人调 reportTrace，Langfuse 上就断了。
+ */
+export interface TraceHint {
+  /** 上报名，最终是 `rpty.sidebar.<name>`：ask / draft / summarize / compact */
+  name: string
+  /** 按终端分，和 brain.json 的 key 一致 */
+  sessionKey: string
+}
+
+function reportCall(
+  trace: TraceHint | undefined,
+  started: number,
+  meta: { model: string; status: string; chars: number; usage: unknown; error?: string }
+): void {
+  if (!trace) return
+  reportTrace(trace.name, trace.sessionKey, started, {
+    model: meta.model,
+    status: meta.status,
+    chars: meta.chars,
+    durationMs: Date.now() - started,
+    usage: meta.usage,
+    ...(meta.error ? { error: meta.error } : {})
+  })
+}
 
 /** 上报编排结构与输入/输出摘要，不放 prompt / completion 原文（new-api 侧已有模型埋点）。 */
 function reportTrace(name: string, sessionKey: string, started: number, meta: Record<string, unknown>): void {

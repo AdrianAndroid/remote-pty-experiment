@@ -257,7 +257,8 @@ export async function brainAsk(
       1200,
       (delta) => emit('chunk', { requestId, kind: 'ask', delta }),
       180000,
-      controller.signal
+      controller.signal,
+      { name: 'ask', sessionKey: req.terminalKey }
     )
     running.delete(requestId)
     if (!res.text) {
@@ -350,7 +351,8 @@ export async function brainDraft(
       2000,
       (delta) => emit('chunk', { requestId, kind: 'draft', delta }),
       240000,
-      controller.signal
+      controller.signal,
+      { name: 'draft', sessionKey: req.terminalKey }
     )
     running.delete(requestId)
     if (!res.text) {
@@ -435,7 +437,8 @@ export async function brainSummarize(req: BrainSummarizeRequest): Promise<BrainS
       { role: 'user', content: head.join('\n\n'), ts: 0 }
     ],
     1200,
-    90000
+    90000,
+    { name: 'summarize', sessionKey: req.terminalKey }
   )
   if (!res.text) return { ok: false, error: res.error || '模型没返回内容' }
   const raw = res.text
@@ -501,7 +504,8 @@ async function compactEntries(terminalKey: string): Promise<BrainEntry[]> {
       { role: 'user', content: lines.slice(0, 8000), ts: 0 }
     ],
     600,
-    60000
+    60000,
+    { name: 'compact', sessionKey: terminalKey }
   )
   const body = text || old.map((e) => `- ${e.title}`).join('\n').slice(0, 2000)
   const mergedEntry: BrainEntry = {
