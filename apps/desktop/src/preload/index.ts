@@ -129,6 +129,7 @@ const bridge: RptyBridge = {
   voiceTranscribe: (req: VoiceTranscribeRequest): Promise<VoiceTranscribeResult> =>
     ipcRenderer.invoke(IpcChannel.VoiceTranscribe, req),
 
+
   updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> =>
     ipcRenderer.invoke(IpcChannel.SettingsSet, patch),
 

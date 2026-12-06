@@ -68,6 +68,7 @@ export async function voiceTranscribe(req: VoiceTranscribeRequest): Promise<Voic
     } catch {
       return { error: '转写接口返回了不识别的内容', model, ms: Date.now() - started }
     }
+    // 按约定：没识别出内容就丢弃这段音频，不重试、不留档
     if (!text) return { error: '没听清，再说一次', model, ms: Date.now() - started }
     return { text, model, ms: Date.now() - started }
   } catch (e) {

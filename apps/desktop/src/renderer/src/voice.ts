@@ -29,14 +29,24 @@ export class VoiceRecorder {
   private wave: number[] = new Array(WAVE_BARS).fill(0)
   private rate = 48000
   private stopped = false
+  /** 整段录音里出现过的最小/最大样本值，用来判断"到底有没有声音"。 */
+  private peak = 0
 
   /** 麦克风授权失败会 throw，调用方负责提示。 */
+  /** 实际打开的采集参数，排查"录到静音"用。 */
+  private infoText = ''
+
   async start(onTick: (tick: RecorderTick) => void): Promise<void> {
     this.reset()
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }
-    })
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     this.stream = stream
+    try {
+      const track = stream.getAudioTracks()[0]
+      const s = track?.getSettings?.() ?? {}
+      this.infoText = `${track?.label || '未知设备'} / ${s.sampleRate ?? '?'}Hz / ${s.channelCount ?? '?'}ch`
+    } catch {
+      this.infoText = '设备信息读不到'
+    }
     const ctx = new AudioContext()
     this.ctx = ctx
     this.rate = ctx.sampleRate
@@ -61,6 +71,7 @@ export class VoiceRecorder {
         if (a > peak) peak = a
       }
       const rms = Math.sqrt(sum / input.length)
+      if (peak > this.peak) this.peak = peak
       // RMS 本来就小，乘个系数让它看起来有反应，再夹到 0..1
       const level = Math.min(1, Math.max(0, rms * 6))
       this.wave = [...this.wave.slice(1), Math.min(1, peak * 1.6)]
@@ -79,6 +90,7 @@ export class VoiceRecorder {
   finish(): ArrayBuffer {
     const rate = this.rate
     const chunks = this.chunks
+    this.lastPeak = this.peak
     this.reset()
     let total = 0
     for (const c of chunks) total += c.length
@@ -92,6 +104,19 @@ export class VoiceRecorder {
     }
     const pcm = resample(merged, rate, TARGET_RATE)
     return encodeWav(pcm, TARGET_RATE)
+  }
+
+  /** 上一次 finish() 的峰值（0..1）；几乎为 0 说明麦克风没出声音。 */
+  lastPeak = 0
+
+  /** 当前录音的采样率，排查设备降级用。 */
+  sampleRate(): number {
+    return this.rate
+  }
+
+  /** 设备描述，排查"录到静音"时直接显示给用户。 */
+  deviceInfo(): string {
+    return this.infoText
   }
 
   /** 取消：直接丢弃，不返回任何东西。 */
@@ -118,6 +143,7 @@ export class VoiceRecorder {
     this.ctx = null
     this.chunks = []
     this.wave = new Array(WAVE_BARS).fill(0)
+    this.peak = 0
     this.stopped = false
   }
 }

@@ -153,6 +153,7 @@ export function BrainPanel({
         recordTimer.current = null
       }
       const wav = rec.finish()
+      const peak = rec.lastPeak
       setLevel(0)
       setWave(new Array(28).fill(0))
       if (cancel) {
@@ -162,6 +163,14 @@ export function BrainPanel({
       if (wav.byteLength < 2048) {
         setVoiceState('idle')
         setVoiceError('没录到声音，按住空格多说一会儿')
+        return
+      }
+      // 录到的是静音：这时候再发给网关只会得到「没听清」，不如直接说清原因
+      if (peak < 0.005) {
+        setVoiceState('idle')
+        setVoiceError(
+          `麦克风没有声音（${rec.deviceInfo() || '未知设备'}，峰值 ${peak.toFixed(4)}）`
+        )
         return
       }
       setVoiceState('transcribing')

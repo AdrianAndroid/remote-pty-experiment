@@ -44,8 +44,10 @@
 
 ## 6. 验收
 
+> 6.2 卡了一轮的根因：`build/entitlements.mac.plist` 缺 `com.apple.security.device.audio-input`，hardened runtime 下 `getUserMedia` 拿到全零静音轨（不报错、不弹框）。补上权标后录音电平 mean -16.9 dB / max 0.0 dB，识别正常。今后改签名不要在 identity 上动，指定要求只由 bundle id + 证书决定。
+
 - [x] 6.1 `pnpm typecheck`、`pnpm test`、`pnpm test:regression` 全绿
-- [ ] 6.2 真机：对着麦克风说「帮我看一下 docker 容器有没有起来」，文字落进输入框且不自动发送（等本人开麦验收）
+- [x] 6.2 真机：对着麦克风说「帮我看一下 docker 容器有没有起来」，文字落进输入框且不自动发送
 - [ ] 6.3 中文输入法打拼音，空格不触发录音（代码已放行 isComposing，待人工验）
 - [ ] 6.4 终端里按空格不触发录音（handler 只挂在侧栏输入框，待人工验）
 - [ ] 6.5 设置里切到 Qwen3-ASR 再录一次，能正常返回（渠道里还没加这个模型名）
