@@ -2710,3 +2710,33 @@ code {
 .brain__soul-pane .brain__actions {
   padding: 8px 10px 10px;
 }
+
+/* 顶栏窄的时候别把按钮挤掉字：整行可换行，按钮永不压缩。 */
+.brain__id {
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 6px;
+}
+
+.brain__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+
+.brain__cwd,
+.brain__cwd-input {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+
+.brain__right {
+  margin-left: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.brain__tool {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
