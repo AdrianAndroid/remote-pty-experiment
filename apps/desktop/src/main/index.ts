@@ -21,7 +21,8 @@ import type {
   BrainDraftRequest,
   BrainSummarizeRequest,
   MenuCommand,
-  RelayConfig
+  RelayConfig,
+  VoiceTranscribeRequest
 } from '../shared/ipc'
 import { IpcChannel } from '../shared/ipc'
 import {
@@ -61,6 +62,7 @@ import {
   saveReadOnly
 } from './store'
 import { loadSettings, saveSettings } from './settings'
+import { voiceTranscribe } from './voice'
 
 /**
  * 兜底：主进程里任何没人接的异常，写进日志而不是弹「A JavaScript error occurred
@@ -582,6 +584,9 @@ function registerIpc(): void {
   )
   ipcMain.handle(IpcChannel.BrainChatSave, (_event, terminalKey: string, chat: BrainChatItem[]) =>
     brainSaveChat(String(terminalKey || ''), Array.isArray(chat) ? chat : [])
+  )
+  ipcMain.handle(IpcChannel.VoiceTranscribe, (_event, req: VoiceTranscribeRequest) =>
+    voiceTranscribe(req)
   )
 
   // 侧栏 Agent：配置（密钥只回布尔）、对话、取消、历史。

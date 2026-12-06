@@ -623,3 +623,17 @@ Mac mini（看屏、打字、侧栏 Agent）
 - 原因：数据通道还在 `CONNECTING` 就 `close()`，而 `closeData` 先 `removeAllListeners()`，没人接 `error` 事件 → 变成主进程未捕获异常。退出终端、断线重连、快速重启客户端都容易撞上。
 - 修法一：`closeData` 里区分状态，`CONNECTING` 用 `terminate()` 硬断，已连上的才 `close()`。
 - 修法二：主进程注册 `uncaughtException` / `unhandledRejection`，写进 `userData/main-crash.log` 后继续跑，不再弹框打断人。
+
+## 24. 语音输入：长按空格说话（2026-12-06）
+
+侧栏最慢的一步是敲需求。加一条语音链路，等价于「对着终端旁边的助手说一句」。
+
+链路：渲染层 `getUserMedia` → `AudioContext` 采 → 线性重采样到 16k → 44 字节头 + 16bit PCM 的 WAV → IPC `voice:transcribe` → 主进程 multipart 上传 → new-api `/v1/audio/transcriptions` → 文字插到光标处。
+
+- 模型默认 `FunAudioLLM/SenseVoiceSmall`（硅基流动，免费）。new-api 侧新建了渠道 #12「SiliconFlow (OpenAI) ASR」，只放这一个模型；后台「测试连接」默认打 chat 会报 `Model does not exist`，那是正常现象，真端点单独验过。
+- 设置里可切 `Qwen/Qwen3-ASR-1.7B`（约 ¥0.013/分钟，渠道里要先加模型名）。
+- 识别结果过一遍替换词典（`noAPI→new-api`、`测篮→rpty`），词典在设置面板里可增删改，存 `settings.json`。
+- 触发：输入框聚焦时长按空格（`keydown` 先 `preventDefault` 起计时；松开 <300ms 补一个空格，≥300ms 转写），外加一个麦克风按钮走同一套状态机。
+- 红线：`isComposing` 全放行（中文输入法）；终端里按空格不触发；录音中失焦即取消；60 秒封顶；音频不落盘；key 只在主进程。
+
+待人工验收：真人对着麦说话、中文输入法打空格、终端里按空格、断网提示。代码与链路（含空录音走完上传）已实机跑通。

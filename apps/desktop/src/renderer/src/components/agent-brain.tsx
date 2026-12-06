@@ -15,6 +15,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { BrainChatItem, BrainEntry, BrainState } from '../../../shared/ipc'
 import { readTerminalTail } from '../lib/terminal-registry'
+import { VoiceRecorder, applyDictionary } from '../voice'
 
 interface BrainPanelProps {
   sessionKey: string
@@ -32,6 +33,11 @@ const DRAFT_LINES = 200
 const DRAFT_BYTES = 16 * 1024
 /** 提示词最多留几版。 */
 const KEEP_VERSIONS = 3
+
+/** 按住多久算「说话」：短于这个时长，松开就是在打空格。 */
+const SPACE_HOLD_MS = 300
+/** 单次录音上限：超过自动结束并转写。 */
+const MAX_RECORD_MS = 60000
 
 function uid(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
@@ -91,6 +97,131 @@ export function BrainPanel({
 
   const askReq = useRef('')
   const draftReq = useRef('')
+
+  // ---------------------------------------------------------------- 语音输入
+  /** idle → listening（录音）→ transcribing（等网关）→ idle */
+  const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing'>('idle')
+  const [level, setLevel] = useState(0)
+  const [wave, setWave] = useState<number[]>(new Array(28).fill(0))
+  const [voiceError, setVoiceError] = useState('')
+  /** 设置里的模型与词典，挂载时读一次（改设置要重开侧栏，够用） */
+  const voiceCfg = useRef<{
+    model: string
+    dictionary: Array<{ from: string; to: string }>
+  }>({ model: '', dictionary: [] })
+  const recorder = useRef<VoiceRecorder | null>(null)
+  const recordTimer = useRef<number | null>(null)
+  const spaceAt = useRef(0)
+  const inputRef = useRef<HTMLTextAreaElement | null>(null)
+
+  useEffect(() => {
+    void window.rpty.getSettings().then((s) => {
+      voiceCfg.current = {
+        model: s.voice?.model || '',
+        dictionary: s.voice?.dictionary || []
+      }
+    })
+  }, [])
+
+  /** 把识别结果插到光标处，不发送。 */
+  const insertText = useCallback((text: string) => {
+    const el = inputRef.current
+    if (!el) {
+      setIdea((prev) => prev + text)
+      return
+    }
+    const start = el.selectionStart ?? el.value.length
+    const end = el.selectionEnd ?? start
+    const next = `${el.value.slice(0, start)}${text}${el.value.slice(end)}`
+    setIdea(next)
+    // React 改完 value 再定位光标，等一帧最稳
+    requestAnimationFrame(() => {
+      el.focus()
+      const pos = start + text.length
+      el.setSelectionRange(pos, pos)
+    })
+  }, [])
+
+  /** 结束并转写；cancel=true 时丢弃。 */
+  const finishVoice = useCallback(
+    async (cancel: boolean) => {
+      const rec = recorder.current
+      if (!rec) return
+      recorder.current = null
+      if (recordTimer.current !== null) {
+        window.clearTimeout(recordTimer.current)
+        recordTimer.current = null
+      }
+      const wav = rec.finish()
+      setLevel(0)
+      setWave(new Array(28).fill(0))
+      if (cancel) {
+        setVoiceState('idle')
+        return
+      }
+      if (wav.byteLength < 2048) {
+        setVoiceState('idle')
+        setVoiceError('没录到声音，按住空格多说一会儿')
+        return
+      }
+      setVoiceState('transcribing')
+      setVoiceError('')
+      const res = await window.rpty.voiceTranscribe({ wav, model: voiceCfg.current.model })
+      setVoiceState('idle')
+      if (res.error || !res.text) {
+        setVoiceError(res.error || '没听清，再说一次')
+        return
+      }
+      insertText(applyDictionary(res.text, voiceCfg.current.dictionary))
+    },
+    [insertText]
+  )
+
+  /** 开始录音（长按空格与麦克风按钮共用）。 */
+  const startVoice = useCallback(async () => {
+    if (voiceState !== 'idle') return
+    const rec = new VoiceRecorder()
+    recorder.current = rec
+    setVoiceError('')
+    setVoiceState('listening')
+    try {
+      await rec.start((tick) => {
+        setLevel(tick.level)
+        setWave(tick.wave)
+      })
+    } catch (e) {
+      recorder.current = null
+      setVoiceState('idle')
+      const msg = e instanceof Error ? e.message : String(e)
+      setVoiceError(/denied|dismiss/i.test(msg) ? '没拿到麦克风权限，去系统设置里允许 rpty' : `麦克风打不开：${msg}`)
+      return
+    }
+    // 60 秒封顶：到点自动结束并转写，不打断说话的人
+    recordTimer.current = window.setTimeout(() => {
+      void finishVoice(false)
+    }, MAX_RECORD_MS)
+  }, [voiceState, finishVoice])
+
+  /** 组件卸载 / 切终端：麦克风必须关掉，不留后台录音。 */
+  useEffect(
+    () => () => {
+      if (recordTimer.current !== null) window.clearTimeout(recordTimer.current)
+      recorder.current?.cancel()
+      recorder.current = null
+    },
+    []
+  )
+
+  useEffect(() => {
+    if (voiceState !== 'listening') return undefined
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      void finishVoice(true)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [voiceState, finishVoice])
 
   const listRef = useRef<HTMLDivElement | null>(null)
   const innerRef = useRef<HTMLDivElement | null>(null)
@@ -505,19 +636,89 @@ export function BrainPanel({
             记忆{memoryCount > 0 ? ` ${memoryCount}` : ''}
           </button>
         </div>
+        {voiceState !== 'idle' && (
+          <div className={`brain__voice brain__voice--${voiceState}`}>
+            <div className="brain__voice-head">
+              <span>{voiceState === 'listening' ? '正在听…' : '识别中…'}</span>
+              <span className="brain__voice-hint">
+                {voiceState === 'listening' ? '松开结束 · Esc 取消' : '等网关返回，稍等'}
+              </span>
+            </div>
+            <div className="brain__voice-bars" aria-hidden="true">
+              {wave.map((v, i) => (
+                <i
+                  key={i}
+                  style={{
+                    // 中间高两边低，看起来像在说话
+                    height: `${Math.max(6, Math.round(v * 26 * (0.6 + 0.4 * Math.sin((i / wave.length) * Math.PI))))}px`
+                  }}
+                />
+              ))}
+            </div>
+            <div className="brain__voice-level">
+              <i style={{ width: `${Math.round(level * 100)}%` }} />
+            </div>
+          </div>
+        )}
+        {voiceError && <div className="brain__voice-error">{voiceError}</div>}
         <textarea
+          ref={inputRef}
           className="brain__input"
           value={idea}
-          placeholder="跟我说：这个需求怎么说、这句提示词哪里不对…（Enter 发送，⇧Enter 换行）"
+          placeholder="跟我说：这个需求怎么说、这句提示词哪里不对…（Enter 发送，⇧Enter 换行，长按空格说话）"
           onChange={(e) => setIdea(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            // 中文输入法：空格是选词键，一律放行，绝不抢
+            if (e.nativeEvent.isComposing) return
+            if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault()
               void send()
+              return
             }
+            // 长按空格说话：先拦下，松开时按住了多久再决定补空格还是转写
+            if (e.code === 'Space' && !e.shiftKey) {
+              if (voiceState !== 'idle') {
+                e.preventDefault()
+                return
+              }
+              e.preventDefault()
+              if (spaceAt.current === 0) {
+                spaceAt.current = Date.now()
+                void startVoice()
+              }
+            }
+          }}
+          onKeyUp={(e) => {
+            if (e.code !== 'Space' || spaceAt.current === 0) return
+            if (e.nativeEvent.isComposing) return
+            const held = Date.now() - spaceAt.current
+            spaceAt.current = 0
+            if (held < SPACE_HOLD_MS) {
+              // 就是个空格：取消录音，补回去
+              void finishVoice(true)
+              insertText(' ')
+              return
+            }
+            void finishVoice(false)
+          }}
+          onBlur={() => {
+            // 录音中失焦（点到终端、切走）：直接取消，不留后台麦克风
+            if (voiceState === 'listening') void finishVoice(true)
           }}
         />
         <div className="brain__actions">
+          <button
+            type="button"
+            className={`brain__btn brain__btn--mic${voiceState === 'listening' ? ' brain__btn--rec' : ''}`}
+            disabled={voiceState === 'transcribing'}
+            title="点击说话（也可以长按空格）"
+            onClick={() => {
+              if (voiceState === 'listening') void finishVoice(false)
+              else void startVoice()
+            }}
+          >
+            {voiceState === 'listening' ? '正在听…' : voiceState === 'transcribing' ? '识别中…' : '🎙'}
+          </button>
           {working ? (
             <button
               type="button"

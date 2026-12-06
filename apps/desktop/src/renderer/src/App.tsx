@@ -1263,6 +1263,9 @@ function SettingsDialog({
       prev ? { ...prev, agent: { ...prev.agent, ...next } as AppSettings['agent'] } : prev
     )
   }
+  const patchVoice = (next: Partial<AppSettings['voice']>): void => {
+    setSettings((prev) => (prev ? { ...prev, voice: { ...prev.voice, ...next } } : prev))
+  }
 
   const save = async (): Promise<void> => {
     if (!settings) return
@@ -1283,7 +1286,13 @@ function SettingsDialog({
       if (agentKey.trim()) agentPatch.apiKey = agentKey.trim()
       const next = await window.rpty.updateSettings({
         proxy: { ...settings.proxy, url },
-        agent: agentPatch
+        agent: agentPatch,
+        voice: {
+          model: settings.voice.model.trim(),
+          dictionary: settings.voice.dictionary
+            .map((d) => ({ from: d.from.trim(), to: d.to.trim() }))
+            .filter((d) => d.from)
+        }
       })
       setSettings(next)
       setInfo(await window.rpty.agentInfo())
@@ -1394,6 +1403,75 @@ function SettingsDialog({
                 placeholder="附加 system 提示（可留空）"
                 onChange={(e) => patchAgent({ systemPrompt: e.target.value })}
               />
+            </div>
+
+            <div className="modal__identity">
+              <p className="modal__identity-title">语音输入（侧栏长按空格说话）</p>
+              <p className="modal__hint">
+                走上面同一个网关的 <code className="modal__code">/audio/transcriptions</code>。
+                SenseVoice 免费但中英混说容易听错，Qwen3-ASR 更准、约 ¥0.013/分钟。
+              </p>
+              <select
+                className="modal__input"
+                value={settings.voice.model}
+                onChange={(e) => patchVoice({ model: e.target.value })}
+              >
+                <option value="FunAudioLLM/SenseVoiceSmall">SenseVoiceSmall（免费）</option>
+                <option value="Qwen/Qwen3-ASR-1.7B">Qwen3-ASR-1.7B（¥0.013/分钟）</option>
+              </select>
+              <p className="modal__hint">
+                替换词典：识别结果落字前先过一遍。左边是常被听错的写法，右边是想要的。
+              </p>
+              {settings.voice.dictionary.map((item, index) => (
+                <div className="modal__dict-row" key={`${item.from}-${index}`}>
+                  <input
+                    className="modal__input"
+                    type="text"
+                    value={item.from}
+                    placeholder="听成"
+                    onChange={(e) => {
+                      const next = settings.voice.dictionary.map((d, i) =>
+                        i === index ? { ...d, from: e.target.value } : d
+                      )
+                      patchVoice({ dictionary: next })
+                    }}
+                  />
+                  <span className="modal__dict-arrow">→</span>
+                  <input
+                    className="modal__input"
+                    type="text"
+                    value={item.to}
+                    placeholder="改成"
+                    onChange={(e) => {
+                      const next = settings.voice.dictionary.map((d, i) =>
+                        i === index ? { ...d, to: e.target.value } : d
+                      )
+                      patchVoice({ dictionary: next })
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    title="删掉这条"
+                    onClick={() =>
+                      patchVoice({
+                        dictionary: settings.voice.dictionary.filter((_, i) => i !== index)
+                      })
+                    }
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  patchVoice({ dictionary: [...settings.voice.dictionary, { from: '', to: '' }] })
+                }
+              >
+                + 加一条
+              </button>
             </div>
 
             <div className="modal__actions">

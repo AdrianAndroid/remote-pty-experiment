@@ -130,7 +130,9 @@ export const IpcChannel = {
   BrainChunk: 'brain:chunk',
   BrainDone: 'brain:done',
   /** 对话整份存回（一屏几十条，不做增量） */
-  BrainChatSave: 'brain:chat-save'
+  BrainChatSave: 'brain:chat-save',
+  /** 语音输入：WAV 交给主进程转写（key 不出主进程） */
+  VoiceTranscribe: 'voice:transcribe'
 } as const
 
 export type MenuCommand =
@@ -327,9 +329,38 @@ export interface AgentInfo {
   collapsed: boolean
 }
 
+/** 语音输入：模型 + 识别结果替换词典。 */
+export interface VoiceDictionaryItem {
+  from: string
+  to: string
+}
+
+export interface VoiceSettings {
+  /** 转写模型，默认免费的 SenseVoice，可切 Qwen3-ASR */
+  model: string
+  /** 识别结果替换：专有名词老被听错，落字前先过一遍 */
+  dictionary: VoiceDictionaryItem[]
+}
+
 export interface AppSettings {
   proxy: ProxySettings
   agent: AgentSettings
+  voice: VoiceSettings
+}
+
+/** 一次转写请求：WAV 在渲染层录好，主进程只负责发。 */
+export interface VoiceTranscribeRequest {
+  /** 16k 单声道 PCM WAV 的原始字节 */
+  wav: ArrayBuffer
+  /** 覆盖设置里的模型（切换测试用） */
+  model?: string
+}
+
+export interface VoiceTranscribeResult {
+  text?: string
+  error?: string
+  model?: string
+  ms?: number
 }
 
 export interface AgentChatOptions {
@@ -720,6 +751,7 @@ export interface RptyBridge {
   updateSettings(patch: {
     proxy?: Partial<ProxySettings>
     agent?: Partial<AgentSettings>
+    voice?: Partial<VoiceSettings>
   }): Promise<AppSettings>
 
   /** 侧栏 Agent：配置（不含密钥明文）、对话、取消、历史 */
@@ -751,6 +783,9 @@ export interface RptyBridge {
     title: string,
     body: string
   ): Promise<BrainEntry[]>
+
+  /** 语音输入：录好的 WAV 交给主进程，key 不出主进程 */
+  voiceTranscribe(req: VoiceTranscribeRequest): Promise<VoiceTranscribeResult>
 
   /** 任务式执行：工具闭环（读终端 → 写终端 → 等结果） */
   agentTaskStart(options: AgentTaskOptions): Promise<{ taskId: string; error?: string }>

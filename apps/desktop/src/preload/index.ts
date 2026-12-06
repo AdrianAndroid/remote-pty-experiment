@@ -31,7 +31,9 @@ import type {
   RelayStatus,
   RptyBridge,
   SessionCreateOptions,
-  SessionCreateResult
+  SessionCreateResult,
+  VoiceTranscribeRequest,
+  VoiceTranscribeResult
 } from '../shared/ipc'
 import { IpcChannel } from '../shared/ipc'
 
@@ -123,6 +125,9 @@ const bridge: RptyBridge = {
   onBrainDone: subscribe<BrainDonePayload>(IpcChannel.BrainDone),
   brainChatSave: (terminalKey: string, chat: BrainChatItem[]): Promise<BrainChatItem[]> =>
     ipcRenderer.invoke(IpcChannel.BrainChatSave, terminalKey, chat),
+
+  voiceTranscribe: (req: VoiceTranscribeRequest): Promise<VoiceTranscribeResult> =>
+    ipcRenderer.invoke(IpcChannel.VoiceTranscribe, req),
 
   updateSettings: (patch: Partial<AppSettings>): Promise<AppSettings> =>
     ipcRenderer.invoke(IpcChannel.SettingsSet, patch),

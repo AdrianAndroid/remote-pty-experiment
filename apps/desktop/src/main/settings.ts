@@ -14,7 +14,7 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 
-import type { AgentSettings, AppSettings, ProxySettings } from '../shared/ipc'
+import type { AgentSettings, AppSettings, ProxySettings, VoiceSettings } from '../shared/ipc'
 
 const DEFAULTS: AppSettings = {
   proxy: {
@@ -32,6 +32,16 @@ const DEFAULTS: AppSettings = {
     showLegacyChat: false,
     width: 340,
     collapsed: false
+  },
+  voice: {
+    // 默认免费的那个；设置面板可切 Qwen/Qwen3-ASR-1.7B
+    model: 'FunAudioLLM/SenseVoiceSmall',
+    // 实测被听错的几个词，先兜着；用户可在设置里继续加
+    dictionary: [
+      { from: 'noAPI', to: 'new-api' },
+      { from: '新API', to: 'new-api' },
+      { from: '测篮', to: 'rpty' }
+    ]
   }
 }
 
@@ -96,11 +106,32 @@ function normalizeAgent(raw: unknown, base: AgentSettings): AgentSettings {
   }
 }
 
+function normalizeVoice(raw: unknown, base: VoiceSettings): VoiceSettings {
+  const item = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>
+  const list = Array.isArray(item.dictionary) ? item.dictionary : base.dictionary
+  const dictionary = list
+    .map((entry) => {
+      const e = (typeof entry === 'object' && entry !== null ? entry : {}) as Record<string, unknown>
+      const from = typeof e.from === 'string' ? e.from.trim() : ''
+      const to = typeof e.to === 'string' ? e.to.trim() : ''
+      return { from, to }
+    })
+    // 空 from 会匹配到所有位置，必须挡掉
+    .filter((e) => e.from)
+    .slice(0, 200)
+  return {
+    model:
+      typeof item.model === 'string' && item.model.trim() ? item.model.trim() : base.model,
+    dictionary: dictionary.length > 0 || Array.isArray(item.dictionary) ? dictionary : base.dictionary
+  }
+}
+
 export function loadSettings(): AppSettings {
   const raw = readRaw()
   return {
     proxy: normalizeProxy(raw.proxy, DEFAULTS.proxy),
-    agent: normalizeAgent(raw.agent, DEFAULTS.agent)
+    agent: normalizeAgent(raw.agent, DEFAULTS.agent),
+    voice: normalizeVoice(raw.voice, DEFAULTS.voice)
   }
 }
 
@@ -108,6 +139,7 @@ export function loadSettings(): AppSettings {
 export function saveSettings(patch: {
   proxy?: Partial<ProxySettings>
   agent?: Partial<AgentSettings>
+  voice?: Partial<VoiceSettings>
 }): AppSettings {
   const current = loadSettings()
   const agentPatch = patch.agent as Record<string, unknown> | undefined
@@ -120,7 +152,10 @@ export function saveSettings(patch: {
     proxy: patch.proxy ? normalizeProxy({ ...current.proxy, ...patch.proxy }, current.proxy) : current.proxy,
     agent: patch.agent
       ? normalizeAgent({ ...current.agent, ...mergedAgent }, current.agent)
-      : current.agent
+      : current.agent,
+    voice: patch.voice
+      ? normalizeVoice({ ...current.voice, ...patch.voice }, current.voice)
+      : current.voice
   }
   const file = settingsPath()
   try {
