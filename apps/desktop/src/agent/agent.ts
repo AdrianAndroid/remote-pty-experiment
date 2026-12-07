@@ -372,6 +372,17 @@ export class Agent {
     const cid = String(message.cid ?? '')
     if (!cid) return
 
+    // resume：这块屏幕上已经有画面（重连 / 换 token 重订阅），只要增量。
+    // 把 256KB 环形缓冲重新喂给一个正在跑的 TUI（vim / claude / htop），
+    // 放进去的是半截转义流，画出来就是错位的残帧 —— 宁可不补。
+    if (message.resume) {
+      const live = this.liveSessions().find((session) => session.token === dataToken)
+      this.log(
+        `viewer ${cid} 复用画面（不补快照${live ? `，会话 ${short(live.sid)}` : ''}）`
+      )
+      return
+    }
+
     const target = this.liveSessions().find((session) => session.token === dataToken)
     // 没有历史也要回一条空快照，否则 relay 那边这个 viewer 会一直等，增量全卡住。
     const payload: Record<string, unknown> = {

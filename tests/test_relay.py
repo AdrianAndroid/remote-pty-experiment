@@ -196,9 +196,12 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         return ws
 
-    async def open_viewer(self, token: str = "t1", client_id: str = "c1") -> FakeWS:
+    async def open_viewer(
+        self, token: str = "t1", client_id: str = "c1", resume: bool = False
+    ) -> FakeWS:
         """数据面必须带 client 身份：relay 会按会话可见域校验。"""
-        ws = self.spawn(f"/d/{token}?role=ctl&client={client_id}&token={TOKEN}")
+        suffix = "&resume=1" if resume else ""
+        ws = self.spawn(f"/d/{token}?role=ctl&client={client_id}{suffix}&token={TOKEN}")
         await self.settle()
         return ws
 
@@ -1175,6 +1178,24 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         for event in other.of_type("SESSION_LIST"):
             ids = [row.get("session_id") for row in (event.get("sessions") or [])]
             self.assertNotIn("secret", ids)
+
+    async def test_resume_viewer_gets_no_snapshot(self) -> None:
+        """resume=1 的观看者不重放环形缓冲，直接开始收增量。
+
+        重放给一个正在跑的 TUI 等于往屏幕上糊半截转义流，画出来全是错位残帧。
+        """
+        await self.agent("n1")
+        ctl = await self.client("c1", host="n1", password=None)
+        await self.create(ctl, sid="s1", token="t1", scope="")
+        agent_ws = await self.open_agent_data("t1")
+        agent_ws.sent.clear()
+
+        viewer = await self.open_viewer("t1", "c1", resume=True)
+        await self.settle()
+        self.assertEqual(agent_ws.of_type("VIEWER_JOINED"), [], "resume 不该向宿主讨快照")
+        self.assertIsNone(viewer.last("SESSION_SNAPSHOT"))
+        self.assertTrue(self.relay.channels["t1"].viewers, "viewer 仍然挂上了")
+        self.assertFalse(viewer.closed, "resume 不该被踢")
 
     async def test_room_close_keeps_data_channel_open(self) -> None:
         """关房不掐数据通道：终端的画面要继续活着，用户回桌面还能接着看。

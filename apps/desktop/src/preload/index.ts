@@ -58,6 +58,7 @@ const bridge: RptyBridge = {
   openPair: () => ipcRenderer.invoke(IpcChannel.PairOpen),
   closePair: () => ipcRenderer.invoke(IpcChannel.PairClose),
   unpair: () => ipcRenderer.invoke(IpcChannel.PairUnpair),
+  restorePair: () => ipcRenderer.invoke(IpcChannel.PairRestore),
   pairMemory: () => ipcRenderer.invoke(IpcChannel.PairMemory),
   rejoinPairMemory: () => ipcRenderer.invoke(IpcChannel.PairMemoryRejoin),
   getPasswordInfo: () => ipcRenderer.invoke(IpcChannel.PasswordInfo),

@@ -58,6 +58,11 @@ interface DevicesScreenProps {
   /** 本机记着的上次配对（离开即解除配对，靠它一键恢复） */
   pairMemory?: PairMemory | null
   onRejoin?: () => void
+  /** 这段配对上次开着几个终端（本机清单里记着，可以一键重开） */
+  restorable?: number
+  onRestore?: () => void
+  /** 解除配对（显式动作；挂电话不再自动解绑） */
+  onUnpair?: () => void
 }
 
 export function DevicesScreen({
@@ -75,6 +80,9 @@ export function DevicesScreen({
   onOpenMine,
   pair,
   onOpenPair,
+  restorable = 0,
+  onRestore,
+  onUnpair,
   pairMemory,
   onRejoin
 }: DevicesScreenProps): React.JSX.Element {
@@ -174,6 +182,43 @@ export function DevicesScreen({
               </li>
             </ul>
           </>
+        )}
+
+        {pair && onUnpair && (
+          <div className="devices__memory">
+            <span>
+              你和 <strong>{pair.peer.name || pair.peer.client.slice(0, 8)}</strong> 的配对会一直保留：
+              挂电话不解除，配对下的终端也长期互见
+            </span>
+            <button
+              type="button"
+              className="devices__ghost"
+              onClick={() => {
+                // 破坏性：配对号作废，挂在上面的终端一起结束。
+                if (window.confirm('解除配对？挂在这段配对下的终端会一起结束。')) onUnpair()
+              }}
+              title="解除配对：配对号作废，挂在上面的终端一起结束"
+            >
+              解除配对
+            </button>
+          </div>
+        )}
+
+        {pair && restorable > 0 && onRestore && (
+          <div className="devices__memory">
+            <span>
+              这段配对上次开着 <strong>{restorable}</strong> 个终端：按本机清单重开（新 shell，
+              标题和编号沿用；跑在里面的进程不会回来）
+            </span>
+            <button
+              type="button"
+              className="devices__ghost"
+              onClick={onRestore}
+              title="按清单重开上次的终端，开在哪台机器、多大、叫什么都会还原"
+            >
+              恢复终端
+            </button>
+          </div>
         )}
 
         {pairMemory && onRejoin && (

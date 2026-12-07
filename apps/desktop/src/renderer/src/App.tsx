@@ -857,6 +857,14 @@ export default function App(): React.JSX.Element {
     void window.rpty.getStatus().then(setStatus)
   }, [pairMemory, openJoin])
 
+  /** 按本机清单把上次这段配对开着的终端重开出来。 */
+  const restorePairSessions = useCallback(async () => {
+    const result = await window.rpty.restorePair()
+    setError(result.ok ? '' : (result.message ?? '恢复失败'))
+    const list = await window.rpty.snapshotSessions()
+    applySnapshot(list)
+  }, [applySnapshot])
+
   const openPasswordSettings = useCallback(() => {
     setPasswordOpen(true)
   }, [])
@@ -939,13 +947,12 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     closeOrLeaveRef.current = async () => {
       if (roomRef.current) {
-        // 离开通话 = 解除配对：配对号作废，这段配对下的终端一起结束。
+        // 离开通话只是挂电话：配对还在，配对下的终端也还在（关房不杀 PTY）。
+        // 解除配对是另一个显式动作（设备列表的配对卡里）。
         await leaveRoom()
-        if (pairIdRef.current) await window.rpty.unpair()
         return
       }
       if (pairOpenRef.current) {
-        if (pairIdRef.current) await window.rpty.unpair()
         await closeWorkspace()
         return
       }
@@ -1069,6 +1076,9 @@ export default function App(): React.JSX.Element {
           onSettings={() => setSettingsOpen(true)}
           passwordIsDefault={status.passwordIsDefault}
           pair={pair}
+          restorable={status.restorable ?? 0}
+          onRestore={() => void restorePairSessions()}
+          onUnpair={() => void window.rpty.unpair()}
           onOpenPair={() => void openPairWorkspace()}
           pairMemory={pairMemory}
           onRejoin={rejoinPair}

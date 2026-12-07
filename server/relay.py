@@ -443,7 +443,11 @@ class Relay:
             role = (query.get("role") or ["ctl"])[0]
             node_id = (query.get("node") or [""])[0]
             client_id = (query.get("client") or [""])[0]
-            await self.handle_data(ws, token, role, node_id, client_id)
+            # resume=1：这块屏幕上已经有画面了，只要增量，**不要**重放环形缓冲。
+            # 一个正在跑的 TUI（vim / claude / htop）把 256KB 半截转义流重新喂给
+            # xterm，画出来就是一坨错位的残帧。
+            resume = (query.get("resume") or [""])[0] in ("1", "true", "yes")
+            await self.handle_data(ws, token, role, node_id, client_id, resume)
         else:
             await ws.close(code=4004, reason="unknown route")
 
@@ -1713,7 +1717,13 @@ class Relay:
         return None
 
     async def handle_data(
-        self, ws: Any, token: str, role: str, node_id: str = "", client_id: str = ""
+        self,
+        ws: Any,
+        token: str,
+        role: str,
+        node_id: str = "",
+        client_id: str = "",
+        resume: bool = False,
     ) -> None:
         """一个 data_token 下的多播通道。
 
@@ -1805,12 +1815,19 @@ class Relay:
         if not channel.node and session is not None and session.node:
             channel.node = session.node
         owner_node = self.nodes.get(channel.node or "")
-        if owner_node is not None and owner_node.ws is not None:
+        if resume:
+            # 画面还在屏幕上：不补快照，直接开始收增量。
+            # 这一步也是"空闲终端 5 秒一次重连"的病根 —— 没有快照就没有字节，
+            # 客户端会以为没连上。
+            viewer.ready = True
+            LOG.info("数据通道 %s viewer %s 复用画面（不再重放）", token[:8], cid)
+        elif owner_node is not None and owner_node.ws is not None:
             # 请 agent 回一份环形缓冲，只补这个新来的。
             # 注意：必须走信令连接 /agent —— 数据通道里的一切字节都会被当成
             # 键盘输入写进 PTY，信令发到那里就会把 JSON 打到终端上。
             await self.send_json(
-                owner_node.ws, {"type": "VIEWER_JOINED", "data_token": token, "cid": cid}
+                owner_node.ws,
+                {"type": "VIEWER_JOINED", "data_token": token, "cid": cid, "resume": False},
             )
             # 兜底：agent 那边卡住（信令断、会话没了）也不能让 viewer 一直等，
             # 否则它收到的增量会无限期排队，看起来就是「连上了但没画面」。

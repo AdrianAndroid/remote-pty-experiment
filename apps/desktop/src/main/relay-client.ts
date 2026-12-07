@@ -102,6 +102,7 @@ import type {
 } from '../shared/ipc'
 import type { SessionState } from '../shared/protocol'
 import { DEFAULT_PASSWORD, loadPassword, passwordDigest, savePassword } from './password'
+import { rememberedTerminals, rememberTerminals } from './tab-memory'
 import { getProfile } from './profile'
 
 interface RemoteSession {
@@ -135,6 +136,14 @@ interface RemoteSession {
   emptyRetries: number
   /** 打开后等快照的计时器。到点没字节就重订阅一次。 */
   snapshotTimer: NodeJS.Timeout | null
+  /**
+   * 这块屏幕是否已经灌过历史。
+   *
+   * 一旦为 true，之后所有重连都走 `resume=1`：**不重放环形缓冲、不清屏**。
+   * 一个正在跑的 TUI（vim / htop / claude）被重放 256KB 半截转义流，
+   * 画出来就是一坨错位残帧 —— 这是"终端放久了变乱"的直接原因。
+   */
+  everAttached: boolean
 }
 
 export interface RelayHandlers {
@@ -252,6 +261,10 @@ export class RelayClient {
   private pair: PairView | null = null
   /** 现在是不是停在「配对桌面」：不进通话也能看配对终端。 */
   private pairOpen = false
+  /** 恢复终端时先记下标题：adopt 那一刻标题还没从 relay 回来。 */
+  private pendingTitles = new Map<string, string>()
+  /** 清单落盘的节流计时器（会话频繁变化时不至于每次都写盘）。 */
+  private memoryTimer: NodeJS.Timeout | null = null
   /** 各节点最近一次上报的会话列表。没进入设备也记着，点进去立刻能挂上。 */
   private readonly lastLists = new Map<string, unknown[]>()
   private manualClose = false
@@ -283,6 +296,7 @@ export class RelayClient {
       room: this.room,
       pair: this.pair,
       pairOpen: this.pairOpen,
+      restorable: this.restorableCount(),
       passwordIsDefault: this.passwordIsDefault
     }
   }
@@ -300,6 +314,7 @@ export class RelayClient {
       room: this.room,
       pair: this.pair,
       pairOpen: this.pairOpen,
+      restorable: this.restorableCount(),
       passwordIsDefault: this.passwordIsDefault,
       message
     })
@@ -446,6 +461,109 @@ export class RelayClient {
     }
   }
 
+  /** 这段配对下现在真正活着的终端。 */
+  private livePairSessions(): RemoteSession[] {
+    const pid = this.pair?.id ?? ''
+    if (!pid) return []
+    return [...this.sessions.values()].filter((session) => session.pair === pid)
+  }
+
+  /**
+   * 还能「恢复」几条。
+   *
+   * 清单记的是"上次这段配对开着哪些终端"；现在活着的已经占了其中的号，
+   * 剩下的才需要用户点一下重开。
+   */
+  restorableCount(): number {
+    const pid = this.pair?.id
+    if (!pid) return 0
+    const live = new Set(this.livePairSessions().map((session) => session.index))
+    return rememberedTerminals(pid).filter((entry) => !live.has(entry.index)).length
+  }
+
+  /** 把当前这段配对下的终端记进清单。now=true 立刻落盘（配对要散场时用）。 */
+  private persistPairMemory(now = false): void {
+    const pid = this.pair?.id
+    if (!pid) return
+    if (now) {
+      if (this.memoryTimer) {
+        clearTimeout(this.memoryTimer)
+        this.memoryTimer = null
+      }
+      this.writePairMemory(pid)
+      return
+    }
+    if (this.memoryTimer) return
+    this.memoryTimer = setTimeout(() => {
+      this.memoryTimer = null
+      this.writePairMemory(pid)
+      this.setStatus(this.phase)
+    }, 1200)
+    this.memoryTimer.unref?.()
+  }
+
+  private writePairMemory(pid: string): void {
+    const list = this.livePairSessions()
+      .slice()
+      .sort((a, b) => a.index - b.index)
+      .map((session) => ({
+        title: session.title,
+        index: session.index,
+        node: session.node,
+        cols: session.cols,
+        rows: session.rows,
+        shell: '',
+        savedAt: Date.now()
+      }))
+    rememberTerminals(pid, list)
+  }
+
+  /**
+   * 按清单把上次那些终端重开出来。
+   *
+   * 「下次再配上对，先去查有没有旧的配对信息」—— 查的就是这份清单：
+   * 同一段配对、同样的编号与标题，只是里面的进程是新的。
+   */
+  async restorePair(): Promise<JoinResult> {
+    if (this.phase !== 'online') return { ok: false, message: '尚未连接 relay' }
+    const pid = this.pair?.id
+    if (!pid) return { ok: false, message: '当前没有配对' }
+    const live = new Set(this.livePairSessions().map((session) => session.index))
+    const missing = rememberedTerminals(pid).filter((entry) => !live.has(entry.index))
+    if (missing.length === 0) return { ok: false, message: '没有需要恢复的终端' }
+
+    const online = this.nodes.filter((node) => node.online).map((node) => node.node)
+    if (online.length === 0) return { ok: false, message: '没有可用的宿主节点' }
+
+    let restored = 0
+    let lastError = ''
+    for (const entry of missing) {
+      if (this.sessions.size >= 20) {
+        lastError = '已达 20 个会话上限'
+        break
+      }
+      // 原来的机器不在线就退回本机（本机也不在就随便挑一台在线的）。
+      const target = online.includes(entry.node)
+        ? entry.node
+        : online.includes(this.hostNode)
+          ? this.hostNode
+          : online[0]
+      const result = await this.create(
+        randomUUID(),
+        entry.cols || 100,
+        entry.rows || 30,
+        entry.shell || undefined,
+        target,
+        { index: entry.index, title: entry.title }
+      )
+      if (result.ok) restored += 1
+      else lastError = result.error ?? lastError
+    }
+    if (restored === 0) return { ok: false, message: lastError || '恢复失败' }
+    this.setStatus(this.phase)
+    return { ok: true, message: `恢复了 ${restored} 个终端` }
+  }
+
   /**
    * 进「配对桌面」：不进通话也能看这段配对下的终端。
    *
@@ -480,6 +598,9 @@ export class RelayClient {
   async unpair(): Promise<JoinResult> {
     if (this.phase !== 'online') return { ok: false, message: '尚未连接 relay' }
     if (!this.pair) return { ok: false, message: '当前没有配对' }
+    // 先把"这段配对上回开着什么"记下来：解除之后终端会被作废，
+    // 但用户下次配回同一个人时要能一键恢复。
+    this.persistPairMemory(true)
     this.sendSignal({ type: 'PAIR_UNPAIR', pair: this.pair.id })
     return { ok: true }
   }
@@ -1099,6 +1220,8 @@ export class RelayClient {
       case 'PAIR_CLOSED': {
         const pairId = String(msg.pair ?? '')
         const byMe = String(msg.by ?? '') === this.clientId
+        // 终端马上要随配对一起作废：先把清单落下来。
+        this.persistPairMemory(true)
         if (this.pair?.id === pairId) this.pair = null
         // 配对桌面没意义了：回设备列表，可见域变了，按新列表重新对表。
         this.pairOpen = false
@@ -1294,6 +1417,16 @@ export class RelayClient {
           existing.title = relayTitle
           this.handlers.onRenamed(existing.leafId, relayTitle)
         }
+        // 刚按清单恢复出来的终端：relay 那边标题还是空的，先用本机记下的补上。
+        if (!existing.title) {
+          const remembered = this.pendingTitles.get(sid)
+          if (remembered) {
+            existing.title = remembered
+            this.handlers.onRenamed(existing.leafId, remembered)
+          }
+        } else {
+          this.pendingTitles.delete(sid)
+        }
         // 列表里还有它，说明之前那次「消失」只是列表晚到，把假死拉回来。
         if (existing.state === 'exited') {
           existing.state = 'active'
@@ -1310,9 +1443,10 @@ export class RelayClient {
         Number(entry.index ?? 0) || 0,
         node,
         ownerId,
-        String(entry.title ?? ''),
+        String(entry.title ?? '') || this.pendingTitles.get(sid) || '',
         entryPair
       )
+      this.persistPairMemory()
     }
 
     // 镜像的会话在远端没了（另一端关掉了），这边如实下线，别留着死标签骗人。
@@ -1417,7 +1551,9 @@ export class RelayClient {
       createdAt: Date.now(),
       bytesSinceOpen: 0,
       emptyRetries: 0,
-      snapshotTimer: null
+      snapshotTimer: null,
+      // 本端还没画过：第一次订阅要历史；画过之后重连只收增量。
+      everAttached: false
     }
     this.sessions.set(leafId, session)
     this.bySessionId.set(sessionId, session)
@@ -1445,7 +1581,8 @@ export class RelayClient {
     cols: number,
     rows: number,
     shell?: string,
-    target?: string
+    target?: string,
+    opts?: { index?: number; title?: string }
   ): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
     if (this.phase !== 'online') return { ok: false, error: '尚未连接 relay' }
     if (!this.agentOnline) return { ok: false, error: '没有可用的宿主节点' }
@@ -1496,7 +1633,9 @@ export class RelayClient {
       createdAt: Date.now(),
       bytesSinceOpen: 0,
       emptyRetries: 0,
-      snapshotTimer: null
+      snapshotTimer: null,
+      // 本端还没画过：第一次订阅要历史；画过之后重连只收增量。
+      everAttached: false
     }
     this.sessions.set(leafId, session)
     this.bySessionId.set(sessionId, session)
@@ -1512,10 +1651,16 @@ export class RelayClient {
       rows,
       shell,
       target: nodeId,
+      // 编号由创建端给：恢复旧终端时原样带回去，标签顺序才不会乱。
+      index: opts?.index && opts.index > 0 ? opts.index : undefined,
       // 终端属于宿主，但"两个人共看同一批"由配对决定：编号按配对统一，
       // 关房不销毁。relay 只按这个标记决定作用域，不存它。
       scope: this.pair ? 'pair' : undefined
     })
+    if (opts?.title) {
+      this.pendingTitles.set(sessionId, opts.title)
+      session.title = opts.title
+    }
     this.openData(session)
 
     return { ok: true, sessionId }
@@ -1580,6 +1725,7 @@ export class RelayClient {
   close(leafId: string): void {
     const session = this.sessions.get(leafId)
     if (!session) return
+    setTimeout(() => this.persistPairMemory(), 0)
 
     if (!session.owned) {
       // 镜像端点 ×：只撤掉自己这块画面，不杀宿主的 PTY。
@@ -1713,7 +1859,12 @@ export class RelayClient {
     if (session.dataWs && session.dataWs.readyState <= WebSocket.OPEN) return
     this.closeData(session)
 
-    const ws = new WebSocket(this.wsUrl(`/d/${session.dataToken}?role=ctl`), {
+    // 已经显示过这个终端 → 只要增量，不重放、不清屏。新开的面板才要历史。
+    const resume = session.everAttached
+    const path = resume
+      ? `/d/${session.dataToken}?role=ctl&resume=1`
+      : `/d/${session.dataToken}?role=ctl`
+    const ws = new WebSocket(this.wsUrl(path), {
       handshakeTimeout: CONNECT_TIMEOUT,
       perMessageDeflate: false
     })
@@ -1723,12 +1874,17 @@ export class RelayClient {
       if (session.state === 'disconnected') {
         this.handlers.onState(session.leafId, 'active')
       }
-      // 新订阅在 relay 眼里就是一个新 viewer：它会重放环形缓冲。先清屏，
-      // 否则重放的 256KB 会叠在旧画面上 —— 状态栏重复、文字错位都是这么来的。
       session.bytesSinceOpen = 0
-      this.handlers.onReset(session.leafId)
+      if (resume) {
+        // 画面还在：不清屏、不等快照，relay 直接开始推增量。
+        session.emptyRetries = 0
+      } else {
+        // 全新订阅：relay 会重放环形缓冲，先清屏，免得历史叠在旧画面上。
+        this.handlers.onReset(session.leafId)
+      }
+      session.everAttached = true
       if (session.snapshotTimer) clearTimeout(session.snapshotTimer)
-      session.snapshotTimer = setTimeout(() => {
+      if (!resume) session.snapshotTimer = setTimeout(() => {
         session.snapshotTimer = null
         if (session.dataWs !== ws || session.state === 'exited') return
         if (session.bytesSinceOpen > 0) return
@@ -1745,7 +1901,7 @@ export class RelayClient {
           // 已经断了
         }
       }, 5000)
-      session.snapshotTimer.unref?.()
+      session.snapshotTimer?.unref?.()
       // 补发连接建立前攒下的按键。
       const queued = session.pending.splice(0)
       for (const chunk of queued) {
@@ -1763,10 +1919,13 @@ export class RelayClient {
       const buf = Buffer.from(raw as Buffer)
       session.bytesSinceOpen += buf.length
       session.emptyRetries = 0
+      // 空快照（会话刚建、还没有任何输出）也算"通道正常"：
+      // 不清这个计时器的话，空闲终端每 5 秒就会被自己重连一次。
       if (session.snapshotTimer) {
         clearTimeout(session.snapshotTimer)
         session.snapshotTimer = null
       }
+      if (buf.length === 0) return
       if (!this.readyLeaves.has(session.leafId)) {
         const queue = this.buffered.get(session.leafId) ?? []
         // 上限 1MB，超了从头丢：宁可少一段历史也不能把内存吃干。

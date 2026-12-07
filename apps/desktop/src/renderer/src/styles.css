@@ -1076,6 +1076,16 @@ code {
   color: #ffc45c;
 }
 
+/* 恢复上次的终端：不是破坏性动作，用绿色 */
+.modebtn--restore {
+  color: #6ecf8f;
+}
+
+.modebtn__dot--ok {
+  background: #6ecf8f;
+  box-shadow: 0 0 6px #6ecf8f66;
+}
+
 .modebtn__dot--warn {
   background: #ffc45c;
   box-shadow: 0 0 6px #ffc45c66;

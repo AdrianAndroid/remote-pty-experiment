@@ -30,6 +30,8 @@ export const IpcChannel = {
   PairClose: 'pair:close',
   /** 渲染 -> 主：解除配对（终端各回创建者桌面） */
   PairUnpair: 'pair:unpair',
+  /** 渲染 -> 主：按本地清单恢复上次那些终端 */
+  PairRestore: 'pair:restore',
   /** 渲染 -> 主：读本机记着的上次配对（离开即解除，下次一键恢复） */
   PairMemory: 'pair:memory',
   /** 渲染 -> 主：用记着的配对信息一键重连（对同一个客户端） */
@@ -282,6 +284,8 @@ export interface RelayStatus {
   pair?: PairView | null
   /** 现在是不是停在「配对桌面」（不进通话也能看配对终端） */
   pairOpen?: boolean
+  /** 按本地清单还能恢复几条上次的终端（0 = 没有可恢复的） */
+  restorable?: number
   /** 自己还在用默认密码 admin123 */
   passwordIsDefault?: boolean
   message?: string
@@ -696,6 +700,8 @@ export interface RptyBridge {
   closePair(): Promise<void>
   /** 解除配对：终端各回创建者的私有桌面 */
   unpair(): Promise<JoinResult>
+  /** 按本地清单恢复上次这段配对开着的终端（新 shell，标题/编号沿用） */
+  restorePair(): Promise<JoinResult>
   /** 上次配对过谁（本机记忆，含密码，文件 600）：没配过返回 null */
   pairMemory(): Promise<PairMemory | null>
   /** 用记着的配对信息一键重连：只有对方在线且密码没改才成功 */
