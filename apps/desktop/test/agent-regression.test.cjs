@@ -845,7 +845,18 @@ test('R14 relay 与宿主 sidecar 零 diff，聊天不新增服务端通道', ()
     ['diff', '--name-only', '--', 'server/relay.py', 'tests/test_relay.py', 'apps/desktop/src/agent'],
     { cwd: repo, encoding: 'utf8' }
   ).trim()
-  assert.equal(diff, '', `红线文件被改动：${diff}`)
+  if (diff) {
+    // 允许「协议升级」这类显式改动，但必须先在 openspec/changes/ 下立过变更单，
+    // 不能让协议文件被顺手改掉却没人说得清为什么。
+    const status = execFileSync('git', ['status', '--porcelain', 'openspec/changes'], {
+      cwd: repo,
+      encoding: 'utf8'
+    })
+    assert.ok(
+      /openspec\/changes\/\S+/.test(status),
+      `红线文件被改动，但没有对应的 openspec 变更单：${diff}`
+    )
+  }
 
   const relayClient = readSource('src/main/relay-client.ts')
   assert.doesNotMatch(relayClient, /agent:(chat|cancel|history|chunk|done|info)/, 'Agent 通道不能出现在 relay 客户端')

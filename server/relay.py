@@ -1840,6 +1840,19 @@ class Relay:
             async for chunk in ws:
                 if isinstance(chunk, str):
                     chunk = chunk.encode("utf-8")
+
+                # 客户端偶尔会发一条控制帧（目前只有 RESYNC）：它发现收到的序号
+                # 跳了号，说明中间漏了字节，要求重新对齐一次起点。
+                # 数据通道里其它字节一律当键盘输入，所以必须先认出来再转发。
+                if chunk[:1] == b"{":
+                    try:
+                        ctl = json.loads(chunk.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        ctl = None
+                    if isinstance(ctl, dict) and ctl.get("type") == "RESYNC":
+                        await self._resync_viewer(channel, viewer)
+                        continue
+
                 self.stats["bytes_from_ctl"] += len(chunk)
                 agent_ws = channel.agent
                 if agent_ws is not None:
@@ -1917,6 +1930,25 @@ class Relay:
         except Exception:  # noqa: BLE001
             LOG.debug("推送字节失败", exc_info=True)
 
+    async def _resync_viewer(self, channel: "Channel", viewer: "Viewer") -> None:
+        """客户端要求重新对齐：倒掉排队的增量，重新问 agent 要一份起点。
+
+        倒掉是对的 —— 那些增量属于「漏掉字节之前的那段画面」，
+        留着重放只会继续错位。
+        """
+        viewer.ready = False
+        viewer.queue = []
+        viewer.queue_bytes = 0
+        if channel.agent is None or channel.agent.closed:
+            LOG.info("viewer %s 要求重同步，但通道没有 agent", viewer.cid)
+            return
+        LOG.info("viewer %s 要求重同步（通道 %s）", viewer.cid, viewer.token[:8])
+        await self.send_json(
+            channel.agent,
+            {"type": "VIEWER_JOINED", "data_token": viewer.token, "cid": viewer.cid, "resume": False},
+        )
+        asyncio.get_running_loop().call_later(2.5, self._force_ready, viewer.cid)
+
     def _force_ready(self, cid: str) -> None:
         viewer = self.viewers.get(cid)
         if viewer is None:
@@ -1928,27 +1960,40 @@ class Relay:
         asyncio.get_running_loop().create_task(self.deliver_snapshot({"cid": cid}))
 
     async def deliver_snapshot(self, msg: Dict[str, Any]) -> None:
-        """agent 的快照按 cid 定向投递，并把它排队中的增量放行。"""
+        """agent 的「起点」元信息按 cid 定向投递，并把它排队中的增量放行。
+
+        不再转发任何历史字节：环形缓冲是原始字节的尾巴，起点会落在半条转义序列
+        中间，写进一个空白终端就是错位残帧。现在只告诉客户端「你的起点序号是多少」，
+        agent 那边同时抖动一次窗口尺寸，让应用自己重画一屏。
+        """
         cid = str(msg.get("cid") or "")
         viewer = self.viewers.get(cid)
         if viewer is None:
             return
-        data_b64 = msg.get("data")
-        if data_b64:
-            try:
-                await self._send_bytes(viewer.ws, base64.b64decode(data_b64))
-            except Exception:  # noqa: BLE001
-                LOG.warning("快照解码失败 cid=%s", cid, exc_info=True)
 
-        # 历史先到，随后放开排队中的增量，画面就和实时接上了。
+        meta = {
+            "type": "SNAPSHOT",
+            "seq": int(msg.get("seq") or 0),
+            "cols": int(msg.get("cols") or 0),
+            "rows": int(msg.get("rows") or 0),
+        }
+        try:
+            await viewer.ws.send(json.dumps(meta))
+        except ConnectionClosed:
+            return
+        except Exception:  # noqa: BLE001
+            LOG.debug("发快照元信息失败", exc_info=True)
+            return
+
+        # 历史先到，随后放开排队中的增量：这些增量的 seq 一定 >= 元信息里的起点，
+        # 客户端按序号消费，重叠的会被自己裁掉。
         viewer.ready = True
         queued = viewer.queue
         viewer.queue = []
         viewer.queue_bytes = 0
         for chunk in queued:
             await self._send_bytes(viewer.ws, chunk)
-        LOG.debug("快照已投递 cid=%s（补 %d 条增量）", cid, len(queued))
-
+        LOG.debug("快照元信息已投递 cid=%s seq=%s（放行 %d 条增量）", cid, meta["seq"], len(queued))
 
 def _const_eq(a: str, b: str) -> bool:
     """固定时间字符串比较，避免通过响应时间猜 token。"""

@@ -372,29 +372,32 @@ export class Agent {
     const cid = String(message.cid ?? '')
     if (!cid) return
 
-    // resume：这块屏幕上已经有画面（重连 / 换 token 重订阅），只要增量。
-    // 把 256KB 环形缓冲重新喂给一个正在跑的 TUI（vim / claude / htop），
-    // 放进去的是半截转义流，画出来就是错位的残帧 —— 宁可不补。
-    if (message.resume) {
-      const live = this.liveSessions().find((session) => session.token === dataToken)
-      this.log(
-        `viewer ${cid} 复用画面（不补快照${live ? `，会话 ${short(live.sid)}` : ''}）`
-      )
-      return
-    }
-
     const target = this.liveSessions().find((session) => session.token === dataToken)
-    // 没有历史也要回一条空快照，否则 relay 那边这个 viewer 会一直等，增量全卡住。
+
+    // 不再给历史字节。环形缓冲是原始字节尾巴，起点落在半条转义序列中间，
+    // 写进一个空白 xterm 就是错位残帧 —— 这正是「画面重复、字符带残影」的来源。
+    //
+    // 现在只告诉客户端「从哪个序号开始」，然后让应用自己重画一屏（SIGWINCH）。
     const payload: Record<string, unknown> = {
       type: 'SESSION_SNAPSHOT',
       cid,
       data_token: dataToken,
+      seq: 0,
+      cols: 0,
+      rows: 0,
       data: ''
     }
     if (target) {
       payload.session_id = target.sid
-      payload.data = target.snapshot().toString('base64')
-      this.log(`给新 viewer ${cid} 补快照 ${target.snapshot().length} 字节（会话 ${short(target.sid)}）`)
+      payload.seq = target.snapshotBase()
+      payload.cols = target.cols
+      payload.rows = target.rows
+      // 顺序不能反：先定基线，再抖动尺寸触发重绘，
+      // 重绘产生的字节序号一定大于基线，客户端才会照单收下。
+      target.requestRepaint()
+      this.log(
+        `给新 viewer ${cid} 定基线 seq=${String(payload.seq)}（会话 ${short(target.sid)}，${target.cols}x${target.rows}）`
+      )
     } else {
       this.log(`VIEWER_JOINED 找不到会话 token=${dataToken.slice(0, 8)}`)
     }

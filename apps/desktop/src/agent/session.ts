@@ -21,6 +21,26 @@ const QUEUE_LOW = 512 * 1024
 /** ws 自己的发送队列低于这个值才算「排空了」。 */
 const WS_BUSY_BYTES = 512 * 1024
 
+/**
+ * 输出帧格式（客户端与 relay 都按这个解析）：
+ *
+ *     byte 0      kind（1 = 增量）
+ *     byte 1..8   seq_start，uint64 大端：这块首字节在整个会话字节流里的偏移
+ *     byte 9..    payload
+ *
+ * 序号是这条链路唯一的「这块属于哪个时刻」的证据。没有它，重放和增量就会重叠、
+ * 丢块也没人发现 —— 屏幕上表现就是同一段输出画两遍、或者字符带着上一行的残影。
+ */
+export const KIND_INCREMENT = 1
+export const FRAME_HEADER_BYTES = 9
+
+export function frameIncrement(seq: number, payload: Buffer): Buffer {
+  const head = Buffer.allocUnsafe(FRAME_HEADER_BYTES)
+  head[0] = KIND_INCREMENT
+  head.writeBigUInt64BE(BigInt(seq), 1)
+  return Buffer.concat([head, payload], FRAME_HEADER_BYTES + payload.length)
+}
+
 export interface PtySessionOptions {
   sid: string
   token: string
@@ -48,7 +68,9 @@ export class PtySession {
   private readonly decoder = new StringDecoder('utf8')
 
   private ring: Buffer = Buffer.alloc(0)
-  private queue: Buffer[] = []
+  /** 输出字节流的总长度：每块输出按这个编号，客户端按序号去重、发现跳号就重新同步。 */
+  private outSeq = 0
+  private queue: { seq: number; buf: Buffer }[] = []
   private queued = 0
   private ws: WebSocket | null = null
   private closed = false
@@ -86,9 +108,31 @@ export class PtySession {
     return this.closed
   }
 
-  /** 环形缓冲的当前内容，给新 viewer 当「当前屏幕」。 */
-  snapshot(): Buffer {
-    return this.ring
+  /**
+   * 新 viewer 的起点序号。
+   *
+   * 不给历史字节 —— 原始字节尾巴从半条转义序列开始，写进空屏必然错位。
+   * 只把「从这一刻起」告诉客户端，然后靠 requestRepaint() 让应用自己重画一屏。
+   */
+  snapshotBase(): number {
+    return this.outSeq
+  }
+
+  /**
+   * 让 PTY 里跑的应用重画当前一屏。
+   *
+   * 不往终端里塞任何字符（那等于替用户敲键盘），只把窗口尺寸抖动一行再抖回来：
+   * 内核会发 SIGWINCH，zsh 的 zle、vim、htop、claude 都会据此整屏重绘。
+   */
+  requestRepaint(): void {
+    if (this.closed) return
+    if (this.rows <= 2) return
+    try {
+      this.proc.resize(this.cols, this.rows - 1)
+      this.proc.resize(this.cols, this.rows)
+    } catch {
+      // PTY 已经没了
+    }
   }
 
   resize(cols: number, rows: number): void {
@@ -117,12 +161,14 @@ export class PtySession {
       this.ring = this.ring.subarray(this.ring.length - RING_BYTES)
     }
 
-    this.queue.push(chunk)
+    const seq = this.outSeq
+    this.outSeq += chunk.length
+    this.queue.push({ seq, buf: chunk })
     this.queued += chunk.length
     // 慢链路下宁可丢最老的输出，也不能把宿主的内存吃穿。
     while (this.queued > QUEUE_HIGH * 2 && this.queue.length > 1) {
       const dropped = this.queue.shift()
-      this.queued -= dropped ? dropped.length : 0
+      this.queued -= dropped ? dropped.buf.length : 0
     }
     if (this.queued > QUEUE_HIGH) this.pausePty()
     this.flush()
@@ -209,11 +255,11 @@ export class PtySession {
         this.schedulePump()
         return
       }
-      const chunk = this.queue.shift()
-      if (!chunk) break
-      this.queued -= chunk.length
+      const item = this.queue.shift()
+      if (!item) break
+      this.queued -= item.buf.length
       try {
-        ws.send(chunk)
+        ws.send(frameIncrement(item.seq, item.buf))
       } catch {
         // 发失败就当丢了，重连后靠快照补
       }

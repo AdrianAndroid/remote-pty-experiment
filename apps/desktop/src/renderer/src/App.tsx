@@ -1046,7 +1046,11 @@ export default function App(): React.JSX.Element {
   // ---------------------------------------------------------- 渲染
 
   // S1：没有连上中继（或用户主动断开）。这一屏只做一件事：建立链路。
-  if (detached || !online || status.phase === 'error') {
+  // 但手上还有终端时不能退到这一屏：一退，工作区连同里面的 xterm 实例一起被卸载，
+  // 回滚缓冲、正在跑的程序、光标位置全丢，重连回来就是一块空屏 —— 用户看到的
+  // 就是「画面被我们自己清空了」。这时留在工作区，靠顶部的「正在重连 relay…」说话。
+  const keepWorkbench = sessions.length > 0 && !detached && status.phase !== 'error'
+  if (!keepWorkbench && (detached || !online || status.phase === 'error')) {
     return (
       <ConnectScreen
         initialUrl={config.url}

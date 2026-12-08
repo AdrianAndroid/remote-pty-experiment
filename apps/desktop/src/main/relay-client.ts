@@ -91,7 +91,7 @@ function askLocalAgent(): Promise<string> {
  */
 
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { connect as netConnect } from 'node:net'
 import os from 'node:os'
 import { join } from 'node:path'
@@ -104,6 +104,28 @@ import type { SessionState } from '../shared/protocol'
 import { DEFAULT_PASSWORD, loadPassword, passwordDigest, savePassword } from './password'
 import { rememberedTerminals, rememberTerminals } from './tab-memory'
 import { getProfile } from './profile'
+
+/**
+ * 输出帧头（与 agent/session.ts 的 frameIncrement 一一对应）：
+ *
+ *     byte 0      kind（1 = 增量）
+ *     byte 1..8   seq_start，uint64 大端
+ *     byte 9..    payload
+ */
+const FRAME_HEADER_BYTES = 9
+const KIND_INCREMENT = 1
+
+/** 临时探针：量按键→回显的往返，默认关闭，量完删掉。 */
+const PROBE = process.env.RPTY_PROBE === '1'
+const PROBE_LOG = join(os.tmpdir(), 'rpty-probe.log')
+function probe(line: string): void {
+  if (!PROBE) return
+  try {
+    appendFileSync(PROBE_LOG, line + '\n')
+  } catch {
+    // 量不出来就算了，别影响主流程
+  }
+}
 
 
 interface RemoteSession {
@@ -133,10 +155,21 @@ interface RemoteSession {
   createdAt: number
   /** 本次数据通道打开后收到的字节数。用来判断「订阅成功但没拿到快照」。 */
   bytesSinceOpen: number
+  /** 已经消费到的字节偏移；-1 = 还没拿到起点。 */
+  lastSeq: number
+  /** 等 agent 给起点期间丢弃所有增量。 */
+  awaitingSnapshot: boolean
+  /** 对端 agent 是否已经升级到「带序号」的协议。 */
+  framed: boolean
+  /** 老协议下已经清过一次屏。 */
+  legacyReset: boolean
+  /** 等起点的看门狗。 */
+  snapTimer: NodeJS.Timeout | null
+  /** 已经催过几次起点。 */
+  resyncs: number
+
   /** 连续几次打开都没有任何字节：超过次数就停手，别无限重连。 */
-  emptyRetries: number
   /** 打开后等快照的计时器。到点没字节就重订阅一次。 */
-  snapshotTimer: NodeJS.Timeout | null
   /**
    * 这块屏幕是否已经灌过历史。
    *
@@ -230,6 +263,12 @@ export class RelayClient {
    * 一个事件循环内最多推一次，攒到 64KB 就立刻推。
    */
   private outPending = new Map<string, { chunks: Buffer[]; bytes: number }>()
+  /**
+   * 已经画过内容的 sessionId：重连时绝不清屏，否则历史会被我们自己抹掉。
+   * 用 sessionId 而不是 leafId —— relay 重启后 panel 的 leafId 会重新生成，
+   * 用它做键等于每次都当成「全新画面」。
+   */
+  private paintedSessions = new Set<string>()
   private outScheduled = false
   /** 面板比会话先就绪时（新建终端就是这种顺序），先把 leafId 记着。 */
   private pendingReady = new Set<string>()
@@ -1551,8 +1590,12 @@ export class RelayClient {
       title,
       createdAt: Date.now(),
       bytesSinceOpen: 0,
-      emptyRetries: 0,
-      snapshotTimer: null,
+      lastSeq: -1,
+      awaitingSnapshot: true,
+      framed: false,
+      legacyReset: false,
+      snapTimer: null,
+      resyncs: 0,
       // 本端还没画过：第一次订阅要历史；画过之后重连只收增量。
       everAttached: false
     }
@@ -1633,8 +1676,12 @@ export class RelayClient {
       title: '',
       createdAt: Date.now(),
       bytesSinceOpen: 0,
-      emptyRetries: 0,
-      snapshotTimer: null,
+      lastSeq: -1,
+      awaitingSnapshot: true,
+      framed: false,
+      legacyReset: false,
+      snapTimer: null,
+      resyncs: 0,
       // 本端还没画过：第一次订阅要历史；画过之后重连只收增量。
       everAttached: false
     }
@@ -1684,9 +1731,15 @@ export class RelayClient {
     const session = this.sessions.get(leafId)
     if (!session) return
     const buf = Buffer.from(data, 'utf8')
+    probe(`W ${Date.now()} ${leafId.slice(0, 6)} ${JSON.stringify(data)}`)
     if (session.dataWs && session.dataWs.readyState === WebSocket.OPEN) {
       session.dataWs.send(buf)
-    } else if (session.pending.length < 512) {
+      return
+    }
+    // 通道没开就不收这段按键：攒起来等会儿一起灌给 PTY，用户看到的是
+    // 「打字没反应 → 再敲一遍 → ls 变成 lsls」。只在建立连接的头 1 秒内留个短窗，
+    // 那次是用户开终端就开始敲，不算事故。
+    if (Date.now() - session.createdAt < 1000 && session.pending.length < 64) {
       session.pending.push(buf)
     }
   }
@@ -1760,25 +1813,7 @@ export class RelayClient {
       this.pendingReady.add(leafId)
       return
     }
-    const session = this.sessions.get(leafId)!
     const queue = this.buffered.get(leafId)
-    // 新挂上来的画面，数据通道却还开着、也没有待灌的字节 —— 说明上一块画面
-    // （渲染进程重载 / 窗口恢复）已经没了，而旧 viewer 还挂在 relay 上。
-    // 重新订阅一次，让 relay 重放快照；否则这个 xterm 会永远停在空白。
-    // 只有「这条通道一个字节都还没来过」才值得重订阅。之前少了这个条件，
-    // 结果是：画面正常、正在出字节的时候，每来一次 ready() 都把通道关掉重开，
-    // 关掉的那一瞬间按键全塞进 pending，重开后一次性灌给 PTY ——
-    // 表现就是「打字没反应，过一会儿 `ls` 变成 `lsls`」。
-    if (
-      !queue &&
-      session.bytesSinceOpen === 0 &&
-      Date.now() - session.createdAt > 3000 &&
-      session.dataWs &&
-      session.dataWs.readyState === WebSocket.OPEN
-    ) {
-      this.closeData(session)
-      this.openData(session)
-    }
     this.readyLeaves.add(leafId)
     if (!queue) return
     this.buffered.delete(leafId)
@@ -1865,50 +1900,27 @@ export class RelayClient {
     if (session.dataWs && session.dataWs.readyState <= WebSocket.OPEN) return
     this.closeData(session)
 
-    // 已经显示过这个终端 → 只要增量，不重放、不清屏。新开的面板才要历史。
-    const resume = session.everAttached
-    const path = resume
-      ? `/d/${session.dataToken}?role=ctl&resume=1`
-      : `/d/${session.dataToken}?role=ctl`
-    const ws = new WebSocket(this.wsUrl(path), {
+    // 永远走「全新订阅」：relay 会让 agent 回一条起点元信息，同时把应用自己
+    // 重画一遍。不再区分 resume —— 「有画面就别清屏」那套启发式正是
+    // 「看着像连上了，其实屏幕是旧的」的来源。
+    const ws = new WebSocket(this.wsUrl(`/d/${session.dataToken}?role=ctl`), {
       handshakeTimeout: CONNECT_TIMEOUT,
       perMessageDeflate: false
     })
     session.dataWs = ws
+    session.awaitingSnapshot = true
+    session.legacyReset = false
 
     ws.on('open', () => {
       if (session.state === 'disconnected') {
         this.handlers.onState(session.leafId, 'active')
       }
       session.bytesSinceOpen = 0
-      if (resume) {
-        // 画面还在：不清屏、不等快照，relay 直接开始推增量。
-        session.emptyRetries = 0
-      } else {
-        // 全新订阅：relay 会重放环形缓冲，先清屏，免得历史叠在旧画面上。
-        this.handlers.onReset(session.leafId)
-      }
+      session.lastSeq = -1
       session.everAttached = true
-      if (session.snapshotTimer) clearTimeout(session.snapshotTimer)
-      if (!resume) session.snapshotTimer = setTimeout(() => {
-        session.snapshotTimer = null
-        if (session.dataWs !== ws || session.state === 'exited') return
-        if (session.bytesSinceOpen > 0) return
-        // 订阅成功但一个字节都没来：多半是连上时宿主还没挂到这条通道，
-        // relay 直接把它标成 ready 而不补快照。重订阅一次就能拿到。
-        if (session.emptyRetries >= 2) {
-          this.handlers.onState(session.leafId, 'disconnected', '画面没有回来，请重新连接')
-          return
-        }
-        session.emptyRetries += 1
-        try {
-          ws.close()
-        } catch {
-          // 已经断了
-        }
-      }, 5000)
-      session.snapshotTimer?.unref?.()
-      // 补发连接建立前攒下的按键。
+      session.resyncs = 0
+      this.armSnapshotWatchdog(session, ws)
+      // 补发建立连接前攒下的按键：只有创建后那一小段窗口会有。
       const queued = session.pending.splice(0)
       for (const chunk of queued) {
         try {
@@ -1920,42 +1932,37 @@ export class RelayClient {
     })
 
     ws.on('message', (raw, isBinary) => {
-      if (!isBinary) return
-      // 复制一份，避免底层 buffer 被复用后渲染层拿到脏数据。
-      const buf = Buffer.from(raw as Buffer)
-      session.bytesSinceOpen += buf.length
-      session.emptyRetries = 0
-      // 空快照（会话刚建、还没有任何输出）也算"通道正常"：
-      // 不清这个计时器的话，空闲终端每 5 秒就会被自己重连一次。
-      if (session.snapshotTimer) {
-        clearTimeout(session.snapshotTimer)
-        session.snapshotTimer = null
-      }
-      if (buf.length === 0) return
-      if (!this.readyLeaves.has(session.leafId)) {
-        const queue = this.buffered.get(session.leafId) ?? []
-        // 上限 1MB，超了从头丢：宁可少一段历史也不能把内存吃干。
-        // 字节数用累加记，别每块都 reduce 一遍整条队列。
-        queue.push(buf)
-        let total = (this.bufferedBytes.get(session.leafId) ?? 0) + buf.length
-        while (total > 1024 * 1024 && queue.length > 1) {
-          total -= queue.shift()!.length
-        }
-        this.buffered.set(session.leafId, queue)
-        this.bufferedBytes.set(session.leafId, total)
+      if (!isBinary) {
+        this.onSnapshotMeta(session, String(raw))
         return
       }
-      this.queueOut(session.leafId, buf)
+      const buf = Buffer.isBuffer(raw) ? (raw as Buffer) : Buffer.from(raw as ArrayBuffer)
+      if (buf.length < FRAME_HEADER_BYTES) return
+      session.bytesSinceOpen += buf.length
+      if (!session.framed) {
+        // 对端还是老 agent（没有帧头，也没发过起点元信息）：退回原始字节流。
+        // 这种情况画面质量没有保证，但至少不能把帧头当文本画到屏幕上。
+        if (!session.legacyReset) {
+          session.legacyReset = true
+          this.handlers.onReset(session.leafId)
+        }
+        this.queueOut(session.leafId, buf)
+        return
+      }
+      if (buf.length < FRAME_HEADER_BYTES) return
+      const kind = buf[0]
+      const seq = Number(buf.readBigUInt64BE(1))
+      if (kind !== KIND_INCREMENT) return
+      this.onIncrement(session, seq, buf.subarray(FRAME_HEADER_BYTES))
     })
 
     ws.on('close', () => {
       if (session.dataWs === ws) session.dataWs = null
-      if (session.snapshotTimer) {
-        clearTimeout(session.snapshotTimer)
-        session.snapshotTimer = null
-      }
       if (session.state === 'exited') return
-      // agent 会自己重连；控制端这边也定时重试，两端都会重放缓冲。
+      // 断了就说实话：这段时间敲的键不会生效。绝不偷偷攒着，等会儿一起灌给 PTY。
+      if (session.state === 'active') {
+        this.handlers.onState(session.leafId, 'disconnected', '连接中断，输入已暂停')
+      }
       if (session.dataTimer) return
       session.dataTimer = setTimeout(() => {
         session.dataTimer = null
@@ -1969,14 +1976,119 @@ export class RelayClient {
     })
   }
 
+  /**
+   * 起点迟迟不来就主动要一次。
+   *
+   * 会发生的场景：relay 刚重启，viewer 的 socket 比 agent 先挂上来，relay 手上没有
+   * 宿主可问，于是什么都不发。这时候画面是空的，客户端必须自己催，
+   * 否则就是「连上了但一片黑」。
+   */
+  private armSnapshotWatchdog(session: RemoteSession, ws: WebSocket): void {
+    if (session.snapTimer) clearTimeout(session.snapTimer)
+    session.snapTimer = setTimeout(() => {
+      session.snapTimer = null
+      if (session.dataWs !== ws) return
+      if (!session.awaitingSnapshot) return
+      if (session.resyncs >= 3) {
+        this.handlers.onState(session.leafId, 'disconnected', '画面没有回来，请重新连接')
+        return
+      }
+      session.resyncs += 1
+      try {
+        ws.send(JSON.stringify({ type: 'RESYNC' }))
+      } catch {
+        return
+      }
+      this.armSnapshotWatchdog(session, ws)
+    }, 2000)
+    session.snapTimer.unref?.()
+  }
+
+  /** agent 给的起点：清屏、定基线，之后只认 seq >= 基线的增量。 */
+  private onSnapshotMeta(session: RemoteSession, text: string): void {
+    let meta: { type?: string; seq?: number; cols?: number; rows?: number }
+    try {
+      meta = JSON.parse(text) as { type?: string; seq?: number; cols?: number; rows?: number }
+    } catch {
+      return
+    }
+    if (meta.type !== 'SNAPSHOT') return
+    const cols = Number(meta.cols ?? 0) || 0
+    const rows = Number(meta.rows ?? 0) || 0
+    if (cols > 0 && rows > 0) {
+      // 镜像端先锁到 PTY 的行列，再清屏：尺寸不对的话重绘出来的换行位置也是错的。
+      session.cols = cols
+      session.rows = rows
+      this.handlers.onResized(session.leafId, cols, rows)
+    }
+    if (session.snapTimer) {
+      clearTimeout(session.snapTimer)
+      session.snapTimer = null
+    }
+    session.resyncs = 0
+    const base = Number(meta.seq ?? 0)
+    if (this.paintedSessions.has(session.sessionId)) {
+      // 这块屏上已经有画面（重连 / 换标签回来）：绝不清屏。
+      // 清掉之后应用只肯重画"当前那一行"，屏幕上就只剩一个光标 —— 那才是
+      // 用户看到的「画面没了」。序号只往前走，已经消费过的不会再画一遍。
+      probe(`K ${Date.now()} ${session.leafId.slice(0, 6)} keep base=${base} last=${session.lastSeq}`)
+      session.lastSeq = Math.max(session.lastSeq, base)
+    } else {
+      // 全新画面：清干净，从起点开始接。重绘由 agent 抖动尺寸触发。
+      probe(`R ${Date.now()} ${session.leafId.slice(0, 6)} reset base=${base}`)
+      this.handlers.onReset(session.leafId)
+      session.lastSeq = base
+    }
+    session.framed = true
+    session.legacyReset = false
+    session.awaitingSnapshot = false
+  }
+
+  /**
+   * 一块增量。三件事：裁掉重叠、发现跳号就重新对齐、其余原样交给渲染层。
+   *
+   * 重叠是必然的 —— 快照定基线那一刻，路上还有在飞的字节；跳号则说明中间真丢了。
+   * 这两种情况以前都被当成「正常数据」直接写进屏幕，于是同一段输出画两遍、
+   * 光标错位、字符带着上一行的残影。
+   */
+  private onIncrement(session: RemoteSession, seq: number, payload: Buffer): void {
+    if (payload.length === 0) return
+    if (session.awaitingSnapshot) return
+    const base = session.lastSeq
+    if (base < 0) return
+    const end = seq + payload.length
+    if (end <= base) return
+    if (seq > base) {
+      // 中间缺字节：继续画下去只会错位，要求从头对齐。
+      this.requestResync(session)
+      return
+    }
+    const skip = base - seq
+    const body = skip > 0 ? payload.subarray(skip) : payload
+    session.lastSeq = base + body.length
+    // 记在 leafId 上而不是 session 对象上：relay 重启后会话对象会被重建，
+    // 对象上的标记一丢，重连时就会把用户的画面清掉。
+    this.paintedSessions.add(session.sessionId)
+    probe(`D ${Date.now()} ${session.leafId.slice(0, 6)} ${body.length}`)
+    this.queueOut(session.leafId, body)
+  }
+
+  private requestResync(session: RemoteSession): void {
+    const ws = session.dataWs
+    if (!ws || ws.readyState !== WebSocket.OPEN) return
+    session.awaitingSnapshot = true
+    session.lastSeq = -1
+    try {
+      ws.send(JSON.stringify({ type: 'RESYNC' }))
+    } catch {
+      // 断了就等重连
+    }
+  }
+
   private closeData(session: RemoteSession): void {
     if (session.dataTimer) {
       clearTimeout(session.dataTimer)
       session.dataTimer = null
-    }
-    if (session.snapshotTimer) {
-      clearTimeout(session.snapshotTimer)
-      session.snapshotTimer = null
     }
     const ws = session.dataWs
     session.dataWs = null
