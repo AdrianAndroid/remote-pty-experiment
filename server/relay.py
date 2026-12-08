@@ -303,6 +303,14 @@ class Relay:
         self.state_file = os.environ.get("RPTY_STATE_FILE", "/data/relay-state.json")
         self._load_state()
 
+        # ---- 踢下线：key -> 解禁时间戳
+        # 有的机器在别人家网络上、SSH 够不着，出了毛病只能从服务端把它「软踢」下去：
+        # 关掉它现有的连接，并在 N 分钟里拒绝重连。到期自动解禁，不需要人工清理。
+        # 键：client id 原文；节点用 "node:<node_id>"。
+        self.kicked: Dict[str, float] = {}
+        # 被踢的机器会每秒撞好几次门；日志限流，否则四小时能刷几万行。
+        self._kick_warn_at: Dict[str, float] = {}
+
         self.started_at = time.time()
         self.stats = {
             "sessions_opened": 0,
@@ -321,6 +329,31 @@ class Relay:
             pass
         except Exception:  # noqa: BLE001 - 对端已死不该影响另一方
             LOG.debug("send_json 失败", exc_info=True)
+
+    def _kicked_left(self, key: str) -> int:
+        """还在禁入期就返回剩余秒数；过期顺手清掉。"""
+        until = self.kicked.get(max(key, ""))
+        if not until:
+            return 0
+        left = int(until - time.time())
+        if left <= 0:
+            self.kicked.pop(key, None)
+            return 0
+        return left
+
+    def _kick_warn(self, key: str, message: str) -> None:
+        now = time.time()
+        if now - self._kick_warn_at.get(key, 0.0) < 30:
+            return
+        self._kick_warn_at[key] = now
+        LOG.warning(message)
+
+    def _kick(self, key: str, minutes: int) -> None:
+        """minutes <= 0 表示解禁。"""
+        if minutes <= 0:
+            self.kicked.pop(key, None)
+            return
+        self.kicked[key] = time.time() + minutes * 60
 
     def check_token(self, path: str) -> bool:
         query = parse_qs(urlparse(path).query)
@@ -388,7 +421,33 @@ class Relay:
             request = args[1] if len(args) > 1 else getattr(connection, "request", None)
             path = ws_path(connection) or str(getattr(request, "path", "") or "")
 
-        if urlparse(path).path != "/healthz":
+        route = urlparse(path).path
+
+        # 禁入名单在这里就拦掉：握手都不给过。
+        # 放在 handle() 里拦也行，但那样 websockets 会为每次敲门打一行「connection open」，
+        # 一台每秒撞两次的机器能把日志刷爆。
+        if route not in ("/healthz", ""):
+            query = parse_qs(urlparse(path).query)
+            if route == "/ctl":
+                key = ((query.get("client") or [""])[0] or "").strip()
+                banned = self._kicked_left(key) if key else 0
+            elif route == "/agent":
+                key = ((query.get("node") or [""])[0] or "default").strip()
+                banned = self._kicked_left(f"node:{key}")
+            elif route.startswith("/d/"):
+                key = ((query.get("node") or [""])[0] or "").strip()
+                banned = self._kicked_left(f"node:{key}") if key else 0
+            else:
+                banned = 0
+            if banned:
+                line = f"HTTP 403：{route} 还在禁入期（剩 {banned} 秒）"
+                if NEW_WS_API and HTTPResponse is not None:
+                    return HTTPResponse(
+                        403, "Forbidden", Headers({"Content-Type": "text/plain"}), line.encode()
+                    )
+                return (403, [("Content-Type", "text/plain")], line.encode())
+
+        if route != "/healthz":
             return None
 
         nodes = {nid: n.summary() for nid, n in self.nodes.items()}
@@ -1232,6 +1291,11 @@ class Relay:
             }
 
     async def handle_agent(self, ws: Any, node_id: str) -> None:
+        left = self._kicked_left(f"node:{node_id}")
+        if left:
+            self._kick_warn(f"n:{node_id}", f"拒绝节点 {node_id}：禁入期还剩 {left} 秒")
+            await ws.close(code=4003, reason="kicked")
+            return
         node = self.nodes.get(node_id)
         if node is None:
             node = Node(id=node_id, name=node_id)
@@ -1369,6 +1433,16 @@ class Relay:
         client_name = ((query.get("name") or [""])[0] or "").strip()
         host_hint = ((query.get("host") or [""])[0] or "").strip()
 
+        # 禁入期里就别再登记了：直接拒、直接关，让它安静地待到期满。
+        left = self._kicked_left(client_id) if client_id else 0
+        if left:
+            self._kick_warn(f"c:{client_id}", f"拒绝客户端 {client_id[:8]}：禁入期还剩 {left} 秒")
+            await self._error(
+                ws, "kicked", f"这台客户端已被服务端暂时下线，约 {max(1, left // 60)} 分钟后可再连"
+            )
+            await ws.close(code=4003, reason="kicked")
+            return
+
         # 名额检查要在登记之前做：老客户端重连（同一个 client_id）不占新名额，
         # 否则一次断线重连就可能被自己顶掉。
         known = self.clients.get(client_id) if client_id else None
@@ -1481,6 +1555,54 @@ class Relay:
 
         if msg_type == "PAIR_UNPAIR":
             await self._handle_unpair(ws, client, msg)
+            return
+
+        if msg_type == "CTL_KICK":
+            # 从服务端把某台机器 / 某个客户端「软踢」下去。
+            # 关掉它现在的连接，并在 N 分钟（默认 30）内拒绝它重连；minutes<=0 是解禁。
+            target_client = str(msg.get("client") or "").strip()
+            target_node = str(msg.get("node") or "").strip()
+            try:
+                minutes = int(msg.get("minutes") or 30)
+            except (TypeError, ValueError):
+                minutes = 30
+            if not target_client and not target_node:
+                await self.send_json(
+                    ws, {"type": "ERROR", "code": "bad_target", "message": "要给 client 或 node"}
+                )
+                return
+            done = []
+            if target_client:
+                self._kick(target_client, minutes)
+                victim = self.clients.get(target_client)
+                for sock in list(victim.conns) if victim else []:
+                    await sock.close(code=4003, reason="kicked")
+                done.append(f"client={target_client[:8]}")
+            if target_node:
+                self._kick(f"node:{target_node}", minutes)
+                victim_node = self.nodes.get(target_node)
+                if victim_node is not None and victim_node.ws is not None:
+                    await victim_node.ws.close(code=4003, reason="kicked")
+                # 它开着的终端数据通道也要断，不然画面还在流。
+                for ch in list(self.channels.values()):
+                    if ch.node == target_node and ch.agent is not None:
+                        try:
+                            await ch.agent.close(code=4003, reason="kicked")
+                        except Exception:  # noqa: BLE001
+                            pass
+                done.append(f"node={target_node}")
+            LOG.warning(
+                "服务端踢下线 %s：%s %d 分钟",
+                ",".join(done),
+                "解禁" if minutes <= 0 else "禁入",
+                abs(minutes),
+            )
+            await self.broadcast_clients()
+            await self.broadcast_nodes()
+            await self.send_json(
+                ws,
+                {"type": "KICKED", "targets": done, "minutes": minutes},
+            )
             return
 
         if msg_type == "CTL_LEAVE":
@@ -1749,6 +1871,16 @@ class Relay:
         channel = self._ensure_channel(token)
 
         if role == "agent":
+            # 数据面同样认禁入名单：只踢控制连接不够，老的 data 通道会自己重连回来，
+            # 屏幕上就还是它在动。
+            owner = node_id or channel.node or ""
+            left = self._kicked_left(f"node:{owner}") if owner else 0
+            if left:
+                self._kick_warn(
+                    f"d:{owner}", f"拒绝数据通道 {token[:8]}：节点 {owner} 禁入期还剩 {left} 秒"
+                )
+                await ws.close(code=4003, reason="kicked")
+                return
             previous = channel.agent
             channel.agent = ws
             # 老版本 agent 的 data_url 不带 node，用通道上记的节点兜底。
@@ -2017,6 +2149,9 @@ async def main() -> None:
         level=os.environ.get("RPty_LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # websockets 自己的连接日志对排查没用，而被踢下线的机器会不停敲门，
+    # 每秒好几行「connection rejected」。真正有用的事件 relay 都单独 LOG 了。
+    logging.getLogger("websockets.server").setLevel(logging.WARNING)
 
     relay = Relay(token)
 
