@@ -2,8 +2,9 @@
  * 键位策略。
  *
  * 规则只有两条，但都是会让人立刻察觉的：
- *   1. Cmd+C 有选区 → 复制（不发 ^C）；无选区 → 交给终端发 \x03
- *   2. 其余带 Cmd 的组合一律放行给浏览器/菜单，让 xterm 的 paste 事件正常走
+ *   1. Cmd+K 清屏（本地，不发给 PTY）
+ *   2. Cmd+C 有选区 → 复制（不发 ^C）；无选区 → 交给终端发 \x03
+ *   3. 其余带 Cmd 的组合一律放行给浏览器/菜单，让 xterm 的 paste 事件正常走
  *
  * attachCustomKeyEventHandler 的语义是「返回 false 表示 xterm 不再处理」，
  * 不是「阻止事件冒泡」，所以返回 false 之后浏览器默认行为照常发生。
@@ -19,6 +20,12 @@ export function installKeyPolicy(term: Terminal): void {
     const metaOnly = event.metaKey && !event.ctrlKey && !event.altKey
 
     if (!metaOnly) return true
+
+    // ⌘K：本地清屏（不发给 PTY）。之前这条根本没绑，按下去什么都不会发生。
+    if (key === 'k') {
+      term.clear()
+      return false
+    }
 
     if (key === 'c') {
       const selection = term.getSelection()

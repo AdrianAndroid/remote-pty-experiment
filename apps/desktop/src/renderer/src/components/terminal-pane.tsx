@@ -231,6 +231,19 @@ export function TerminalPane({
         applyLayout()
       })
     }
+    // 窗口重新获得焦点时，把键盘焦点还给终端：否则按键会落在一个看不见的
+    // 旧输入框里，攒成「输入有缓存、下次才冒出来」的样子。
+    const refocus = (): void => {
+      if (!activeRef.current) return
+      const el = document.activeElement as HTMLElement | null
+      const tag = el?.tagName
+      const isOtherField =
+        (tag === 'INPUT' || tag === 'TEXTAREA') && !el?.classList.contains('xterm-helper-textarea')
+      if (isOtherField) return
+      term.focus()
+    }
+    window.addEventListener('focus', refocus)
+
     const observer = new ResizeObserver(schedule)
     if (host) observer.observe(host)
     window.addEventListener('resize', schedule)
@@ -243,6 +256,7 @@ export function TerminalPane({
       window.rpty.unready(leafId)
       observer.disconnect()
       window.removeEventListener('resize', schedule)
+      window.removeEventListener('focus', refocus)
       if (pending) cancelAnimationFrame(pending)
       detachWebgl()
       unregisterTerminal(leafId, term)
