@@ -33,5 +33,5 @@
 
 ## 5. 发版
 
-- [ ] 5.1 `scp server/relay.py` 到云主机并 `docker restart rpty-relay`
-- [ ] 5.2 两端 rpty 客户端都升级到同一构建（协议不兼容老的）
+- [x] 5.1 `scp server/relay.py` 到云主机并 `docker restart rpty-relay`（已完成，healthz 正常）
+- [ ] 5.2 两端 rpty 客户端都升级到同一构建（协议不兼容老的）—— mini 已完成，MacBook Pro 待明天重启升级
