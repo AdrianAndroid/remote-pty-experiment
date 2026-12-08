@@ -1765,8 +1765,13 @@ export class RelayClient {
     // 新挂上来的画面，数据通道却还开着、也没有待灌的字节 —— 说明上一块画面
     // （渲染进程重载 / 窗口恢复）已经没了，而旧 viewer 还挂在 relay 上。
     // 重新订阅一次，让 relay 重放快照；否则这个 xterm 会永远停在空白。
+    // 只有「这条通道一个字节都还没来过」才值得重订阅。之前少了这个条件，
+    // 结果是：画面正常、正在出字节的时候，每来一次 ready() 都把通道关掉重开，
+    // 关掉的那一瞬间按键全塞进 pending，重开后一次性灌给 PTY ——
+    // 表现就是「打字没反应，过一会儿 `ls` 变成 `lsls`」。
     if (
       !queue &&
+      session.bytesSinceOpen === 0 &&
       Date.now() - session.createdAt > 3000 &&
       session.dataWs &&
       session.dataWs.readyState === WebSocket.OPEN
