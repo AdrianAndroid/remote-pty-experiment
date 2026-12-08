@@ -624,8 +624,10 @@ export class RelayClient {
   }
 
   async closePair(): Promise<void> {
-    if (!this.pairOpen) return
-    this.exitPairLocal()
+    if (this.pairOpen) this.exitPairLocal()
+    // 不管刚才在不在配对模式，都要上报一次。
+    // 之前这里 `if (!this.pairOpen) return`，碰上主进程侧早就退出了配对、
+    // 界面却还停在配对桌面的时候，点「离开」什么都不发生 —— 用户看到的就是退不出去。
     this.setStatus(this.phase)
   }
 
@@ -804,9 +806,13 @@ export class RelayClient {
 
   /** 主动离开：relay 会同时关掉对方那头，两个人一起回列表。 */
   async leaveRoom(): Promise<void> {
-    if (!this.room) return
-    this.sendSignal({ type: 'ROOM_LEAVE' })
-    this.leaveRoomLocal()
+    if (this.room) {
+      this.sendSignal({ type: 'ROOM_LEAVE' })
+      this.leaveRoomLocal()
+    }
+    // 同样无视「本地已经不在房间里」：界面可能还挂着旧的房间信息，
+    // 一次无条件上报才能保证按下「离开」必定回到设备列表。
+    this.setStatus(this.phase)
   }
 
   /**

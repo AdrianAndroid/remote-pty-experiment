@@ -785,7 +785,10 @@ export default function App(): React.JSX.Element {
   /** 回列表：撤画面、不动 PTY。 */
   const closeWorkspace = useCallback(async () => {
     privateNodeRef.current = null
-    if (pairOpen) await window.rpty.closePair()
+    // 必须读 ref 而不是闭包里的 pairOpen：这个回调的依赖是 []（故意不随状态重建），
+    // 闭包里会一直是首次渲染那个 false，于是「在配对桌面点离开」根本不调 closePair，
+    // 主进程仍在配对模式，界面就一直停在配对桌面 —— 退不出去。
+    if (pairOpenRef.current) await window.rpty.closePair()
     await window.rpty.activateNode(null)
     setPrivateNode(null)
     setSessions([])
