@@ -168,14 +168,45 @@ export function TerminalPane({
     // 首帧先按 PTY 尺寸铺好（镜像端），创建端交给 fit。
     applyLayout()
 
+    // 把同一帧内到达的字节合并成一次写入：TUI 全屏重绘时一帧能来十几块，
+    // 每块都单独 write 会让 xterm 连着重绘十几遍，主观感受就是「打字发飘」。
+    let inbox: Uint8Array[] = []
+    let scheduled = false
+    const flush = (): void => {
+      scheduled = false
+      if (!inbox.length) return
+      const chunks = inbox
+      inbox = []
+      if (chunks.length === 1) {
+        term.write(chunks[0])
+        return
+      }
+      // 拼成一块再交给 xterm：一次 parse，一次重绘。
+      let total = 0
+      for (const chunk of chunks) total += chunk.length
+      const merged = new Uint8Array(total)
+      let offset = 0
+      for (const chunk of chunks) {
+        merged.set(chunk, offset)
+        offset += chunk.length
+      }
+      term.write(merged)
+    }
     const offData = window.rpty.onData(({ leafId: incoming, data }) => {
-      if (incoming === leafId) term.write(data)
+      if (incoming !== leafId) return
+      inbox.push(data)
+      if (scheduled) return
+      scheduled = true
+      requestAnimationFrame(flush)
     })
 
     // 数据通道重新订阅：relay 会把环形缓冲再放一遍。必须先清屏，
     // 否则重放的快照会叠在旧画面上（状态栏重复、文字错行）。
     const offReset = window.rpty.onReset(({ leafId: incoming }) => {
-      if (incoming === leafId) term.reset()
+      if (incoming === leafId) {
+        inbox = []
+        term.reset()
+      }
     })
 
     // 订阅建好之后再通知主进程「可以灌了」，这样攒住的快照和增量才有人接。
