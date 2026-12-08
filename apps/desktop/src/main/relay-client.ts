@@ -121,7 +121,7 @@ const PROBE_LOG = join(os.tmpdir(), 'rpty-probe.log')
 function probe(line: string): void {
   if (!PROBE) return
   try {
-    appendFileSync(PROBE_LOG, line + '\n')
+    appendFileSync(PROBE_LOG, `p${process.pid} ${line}\n`)
   } catch {
     // 量不出来就算了，别影响主流程
   }
@@ -1729,7 +1729,10 @@ export class RelayClient {
   write(leafId: string, data: string): void {
     if (this.readOnly) return
     const session = this.sessions.get(leafId)
-    if (!session) return
+    if (!session) {
+      probe(`X ${Date.now()} ${leafId.slice(0, 6)} miss ${[...this.sessions.keys()].map((k) => k.slice(0, 6)).join(',')}`)
+      return
+    }
     const buf = Buffer.from(data, 'utf8')
     probe(`W ${Date.now()} ${leafId.slice(0, 6)} ${JSON.stringify(data)}`)
     if (session.dataWs && session.dataWs.readyState === WebSocket.OPEN) {
