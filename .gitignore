@@ -64,3 +64,4 @@ ops/local.md
 installers/*.deb
 installers/*.dmg
 installers/*.exe
+dist/
