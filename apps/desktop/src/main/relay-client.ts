@@ -1942,6 +1942,17 @@ export class RelayClient {
       const buf = Buffer.isBuffer(raw) ? (raw as Buffer) : Buffer.from(raw as ArrayBuffer)
       if (buf.length < FRAME_HEADER_BYTES) return
       session.bytesSinceOpen += buf.length
+      if (!session.framed && buf[0] === KIND_INCREMENT && buf.length >= FRAME_HEADER_BYTES) {
+        // 新 agent、旧 relay：agent 已经在发序号帧，但 relay 不认识 SESSION_SNAPSHOT
+        // 那条元信息，起点到不了这里。就地认一下帧头，从这一帧开始接 ——
+        // 比把帧头当文本画到屏幕上、或者干脆什么都不画强得多。
+        session.framed = true
+        session.awaitingSnapshot = false
+        session.lastSeq = Number(buf.readBigUInt64BE(1))
+        probe(`F ${Date.now()} ${session.leafId.slice(0, 6)} sniff seq=${session.lastSeq}`)
+        this.onIncrement(session, session.lastSeq, buf.subarray(FRAME_HEADER_BYTES))
+        return
+      }
       if (!session.framed) {
         // 对端还是老 agent（没有帧头，也没发过起点元信息）：退回原始字节流。
         // 这种情况画面质量没有保证，但至少不能把帧头当文本画到屏幕上。
