@@ -137,8 +137,8 @@ interface RemoteSession {
   state: SessionState
   dataWs: WebSocket | null
   dataTimer: NodeJS.Timeout | null
-  /** 数据通道还没连上时收到的写入，先攒着。 */
-  pending: Buffer[]
+  /** 数据通道还没连上时收到的写入，先攒着（带时间戳，太旧的丢掉）。 */
+  pending: Array<{ buf: Buffer; at: number }>
   /** true = 这个 PTY 是本端建的（能改尺寸、能重连时补 SESSION_CREATE）；false = 镜像别人的。 */
   owned: boolean
   /** 这个 PTY 跑在哪个节点上 */
@@ -1745,11 +1745,14 @@ export class RelayClient {
       session.dataWs.send(buf)
       return
     }
-    // 通道没开就不收这段按键：攒起来等会儿一起灌给 PTY，用户看到的是
-    // 「打字没反应 → 再敲一遍 → ls 变成 lsls」。只在建立连接的头 1 秒内留个短窗，
-    // 那次是用户开终端就开始敲，不算事故。
-    if (Date.now() - session.createdAt < 1000 && session.pending.length < 64) {
-      session.pending.push(buf)
+    // 通道没开（对端抖动时）就攒起来，等通道连上补发。
+    // 只留 3 秒内的按键、总共不超过 4KB：太旧的丢掉，避免「半天后突然灌一串」。
+    const now = Date.now()
+    session.pending = session.pending.filter((q) => now - q.at < 3000)
+    let bytes = session.pending.reduce((n, q) => n + q.buf.length, 0)
+    if (bytes + buf.length <= 4096) {
+      session.pending.push({ buf, at: now })
+      bytes += buf.length
     }
   }
 
@@ -1930,10 +1933,11 @@ export class RelayClient {
       session.resyncs = 0
       this.armSnapshotWatchdog(session, ws)
       // 补发建立连接前攒下的按键：只有创建后那一小段窗口会有。
-      const queued = session.pending.splice(0)
-      for (const chunk of queued) {
+      const now = Date.now()
+      const queued = session.pending.splice(0).filter((q) => now - q.at < 3000)
+      for (const q of queued) {
         try {
-          ws.send(chunk)
+          ws.send(q.buf)
         } catch {
           break
         }

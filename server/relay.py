@@ -423,6 +423,31 @@ class Relay:
 
         route = urlparse(path).path
 
+        # 老协议 agent（Python）请走：它跟同 node 的新 agent 会互相顶掉，
+        # 通道每 0.5 秒重建一次，共享终端就没法用了。新 agent 是 Node 的 ws，
+        # 默认不发 User-Agent，靠这个就能分清。
+        ua = ""
+        try:
+            if connection is not None:
+                hdrs = getattr(getattr(connection, "request", None), "headers", None)
+                ua = str(hdrs.get("User-Agent") or "") if hdrs is not None else ""
+            else:
+                hdrs = args[1] if len(args) > 1 else {}
+                ua = str(hdrs.get("User-Agent") or "")
+        except Exception:
+            ua = ""
+        if ua.startswith("Python/") and route not in ("/healthz", ""):
+            self._kick_warn(
+                f"legacy:{route}",
+                f"拒绝老协议 Python agent（{route}）：请升级到客户端内置 agent",
+            )
+            line = "legacy agent: please upgrade"
+            if NEW_WS_API and HTTPResponse is not None:
+                return HTTPResponse(
+                    403, "Forbidden", Headers({"Content-Type": "text/plain"}), line.encode()
+                )
+            return (403, [("Content-Type", "text/plain")], line.encode())
+
         # 禁入名单在这里就拦掉：握手都不给过。
         # 放在 handle() 里拦也行，但那样 websockets 会为每次敲门打一行「connection open」，
         # 一台每秒撞两次的机器能把日志刷爆。
