@@ -14,3 +14,9 @@
 - [x] 3.1 本地 demo relay：踢不存在的 client → 回 `KICKED`；再用同一 client id 连 → `ERROR kicked` + `4003`
 - [x] 3.2 生产：踢 `zhaojiandeMacBook-Pro-e824` + 它那个 client → 节点 online:false、channels 0、日志降到个位数/分钟
 - [x] 3.3 `/_dl/app.asar` 瘦身版仍可下载（未受影响）
+
+## 4 双架构打包（2026-12-09）
+- [x] 4.1 `build-asar-local.mjs`：node-pty 只留 `prebuilds/darwin-{x64,arm64}`，删 build/ 与源码
+- [x] 4.2 打包前清空 `app.asar.unpacked`（asar 只加不删，旧 build 会一直跟着）
+- [x] 4.3 本机（Intel）实测：终端正常起来，走 `prebuilds/darwin-x64`
+- [x] 4.4 载荷改为 `rpty-payload.zip`（asar + unpacked，471KB），已上传 `/_dl/`

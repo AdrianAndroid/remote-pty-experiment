@@ -11,6 +11,7 @@
 import { createRequire } from 'node:module'
 import {
   existsSync,
+  rmSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -120,9 +121,33 @@ if (skipped.length) {
 }
 console.log('  out:', `${(outStats.bytes / 1024 / 1024).toFixed(1)}MB`)
 
+// 2.5 node-pty 只留「官方预编译」
+// 它自带的 prebuilds/<平台>-<架构>/ 是按架构分好的，而 build/Release 是**本机编译**那一份。
+// utils.loadNativeModule 的查找顺序是 build/Release → build/Debug → prebuilds/<平台>-<架构>，
+// 所以只要 build/ 在，Apple 芯片的机器就会先撞上 x64 的 pty.node（加载失败，或者更糟：
+// 通过 Rosetta 勉强起来但 PTY 行为诡异）。删掉 build/ 与源码，让每一台机器各取所需，
+// 同一份包同时支持 Intel 和 Apple 芯片。
+const PTY = join(STAGE, 'node_modules', 'node-pty')
+if (existsSync(PTY)) {
+  for (const junk of ['build', 'deps', 'src', 'third_party', 'scripts', 'binding.gyp']) {
+    rmSync(join(PTY, junk), { recursive: true, force: true })
+  }
+  const pre = join(PTY, 'prebuilds')
+  if (existsSync(pre)) {
+    // 只留 mac 的两种架构（这个项目不出 Windows 包）。
+    for (const e of readdirSync(pre)) {
+      if (!e.startsWith('darwin-')) rmSync(join(pre, e), { recursive: true, force: true })
+    }
+    console.log('  node-pty 预编译:', readdirSync(pre).join(', '))
+  }
+}
+
 // 3. 打 asar，node-pty 走 unpack
 mkdirSync(dirname(OUT_ASAR), { recursive: true })
 if (existsSync(OUT_ASAR)) renameSync(OUT_ASAR, `${OUT_ASAR}.old.${Date.now()}`)
+// unpack 目录必须清掉重建：asar 只往里加文件、从不删，上一次编译留下的
+// node-pty/build 会一直跟着走，等于白瘦身（还会把 x64 的 pty.node 塞给 Apple 芯片机器）。
+rmSync(join(APP, 'release', 'mac', 'app.asar.unpacked'), { recursive: true, force: true })
 await asar.createPackageWithOptions(STAGE, OUT_ASAR, {
   unpackDir: '**/node_modules/node-pty/**',
   unpack: 'node_modules/node-pty/**'
